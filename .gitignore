@@ -1,0 +1,27 @@
+# Dependencies & Build Output
+node_modules/
+dist/
+*.log
+
+# Private Scanned Documents & Local SSL Certificates
+scanned_docs/
+
+# Android Build Artifacts, Keystores & Local SDK Paths
+*.apk
+*.aab
+*.jks
+*.keystore
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/app/release/
+android/capacitor-cordova-android-plugins/build/
+
+# OS, IDE & Caches
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+tsconfig.tsbuildinfo
+*.traineddata

@@ -1,0 +1,30 @@
+{
+  "name": "SmartScan Pro - Máy Quét Tài Liệu",
+  "short_name": "SmartScan Pro",
+  "description": "Quét tài liệu thông minh, tự nhận diện khổ giấy A4/A5/CCCD, tự động che Họ tên/CCCD và xuất PDF trên PC, iOS & Android.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#1E293B",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
