@@ -20,6 +20,7 @@ import {
   detectDocumentCorners,
   FULL_CORNERS,
   loadImageElement,
+  orderCorners,
 } from '../lib/scannerEngine';
 import type {
   DraftPageInput,
@@ -450,8 +451,11 @@ export const CropAndSizeStep: React.FC<CropAndSizeStepProps> = ({
 
         <button
           type="button"
-          onClick={onNext}
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-blue-600 px-4 text-sm font-bold text-white shadow-sm hover:bg-blue-500 cursor-pointer"
+          onClick={() => {
+            onUpdateDraft(activeIdx, { corners: orderCorners(draft.corners) });
+            onNext();
+          }}
+          className="inline-flex min-h-11 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-sm font-bold text-white shadow-sm hover:bg-blue-500 cursor-pointer"
         >
           <span>Nắn thẳng</span>
           <ArrowRight className="h-4 w-4" />
@@ -470,30 +474,30 @@ export const CropAndSizeStep: React.FC<CropAndSizeStepProps> = ({
         />
 
         {/* Floating quick tools on image */}
-        <div className="pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-2">
-          <div className="pointer-events-auto flex items-center gap-1.5 rounded-2xl border border-slate-700/80 bg-slate-900/90 p-1.5 shadow-xl backdrop-blur-md">
+        <div className="pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-2 max-w-[96vw]">
+          <div className="pointer-events-auto flex items-center gap-1 rounded-2xl border border-slate-700/80 bg-slate-900/90 p-1 shadow-xl backdrop-blur-md">
             <button
               type="button"
               onClick={handleAutoDetectAgain}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-emerald-400 hover:bg-slate-800 cursor-pointer"
+              className="inline-flex min-h-10 whitespace-nowrap items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold text-emerald-400 hover:bg-slate-800 cursor-pointer"
             >
-              <Scan className="h-4 w-4" />
+              <Scan className="h-4 w-4 shrink-0" />
               <span>Tự bắt viền</span>
             </button>
             <button
               type="button"
               onClick={handleFullFrame}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
+              className="inline-flex min-h-10 whitespace-nowrap items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
             >
-              <Maximize2 className="h-4 w-4" />
+              <Maximize2 className="h-4 w-4 shrink-0" />
               <span>Toàn khung</span>
             </button>
             <button
               type="button"
               onClick={handleRotate}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
+              className="inline-flex min-h-10 whitespace-nowrap items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
             >
-              <RotateCw className="h-4 w-4" />
+              <RotateCw className="h-4 w-4 shrink-0" />
               <span>Xoay {draft.rotation}°</span>
             </button>
           </div>

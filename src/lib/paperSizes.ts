@@ -177,7 +177,7 @@ export function estimateRectAspectRatio(
     const k3 = det3(v1, v4, v2) / denom3;
 
     // Positive finite depth ratios are required for a physically valid quadrilateral
-    if (k2 > 0.2 && k2 < 5.0 && k3 > 0.2 && k3 < 5.0) {
+    if (k2 > 0.45 && k2 < 2.2 && k3 > 0.45 && k3 < 2.2) {
       const tiltStrength = Math.max(Math.abs(k2 - 1), Math.abs(k3 - 1));
       if (tiltStrength > 0.025) {
         const diag = Math.hypot(imgWidth, imgHeight);

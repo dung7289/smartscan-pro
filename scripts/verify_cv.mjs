@@ -170,6 +170,81 @@ const brX = (Hmat[0] * 210 + Hmat[1] * 297 + Hmat[2]) / d;
 const brY = (Hmat[3] * 210 + Hmat[4] * 297 + Hmat[5]) / d;
 assert.ok(Math.abs(brX - 330) < 0.01 && Math.abs(brY - 360) < 0.01);
 
+// Test 9: EXACT tough real-world case from user screenshot:
+// A4 paper with dense table grid rotated -28° on brown wooden desk WITH heavy diagonal shadow
+// (upper-left half of paper has lum ~102, almost equal to wood desk lum ~88!)
+const W9 = 240, H9 = 320;
+const rgba9 = new Uint8Array(W9 * H9 * 4);
+const paperCX = 120, paperCY = 160;
+const halfW = 68, halfH = Math.round(halfW * (297 / 210)); // 68 x 96 => exact A4
+const ang = (-28 * Math.PI) / 180;
+const cosA = Math.cos(ang), sinA = Math.sin(ang);
+
+for (let y = 0; y < H9; y++) {
+  for (let x = 0; x < W9; x++) {
+    const i = (y * W9 + x) * 4;
+    // Rotate pixel into paper-local frame
+    const dx = x - paperCX;
+    const dy = y - paperCY;
+    const lx = dx * cosA + dy * sinA;
+    const ly = -dx * sinA + dy * cosA;
+    const inPaper = Math.abs(lx) <= halfW && Math.abs(ly) <= halfH;
+
+    if (!inPaper) {
+      // Brown wooden desk with slight grain
+      const g = ((x * 3 + y) % 11) - 5;
+      rgba9[i] = Math.min(255, Math.max(0, 112 + g));
+      rgba9[i + 1] = Math.min(255, Math.max(0, 80 + g));
+      rgba9[i + 2] = Math.min(255, Math.max(0, 56 + g));
+      rgba9[i + 3] = 255;
+    } else {
+      // Diagonal shadow splits the paper in half (upper-left darkened to ~102!)
+      const inShadow = (lx * 0.8 + ly * 0.6) < 0;
+      const base = inShadow ? 104 : 212;
+      // Dense table grid inside paper (tries to fool naive gradient edge scoring!)
+      const isGrid =
+        (Math.abs(Math.round(lx) % 16) === 0 || Math.abs(Math.round(ly) % 12) === 0) &&
+        Math.abs(lx) < halfW - 6 && Math.abs(ly) < halfH - 8;
+      const v = isGrid ? Math.round(base * 0.45) : base;
+      // Neutral paper tint (slight cool/gray balance)
+      rgba9[i] = v;
+      rgba9[i + 1] = v;
+      rgba9[i + 2] = Math.min(255, v + 2);
+      rgba9[i + 3] = 255;
+    }
+  }
+}
+
+const det9 = detectDocumentCornersFromRgba(rgba9, W9, H9);
+assert.equal(det9.detected, true, 'Should detect rotated shadowed A4 paper');
+const q9px = det9.corners.map((c) => ({ x: c.x * W9, y: c.y * H9 }));
+const sides9 = [0, 1, 2, 3].map((k) =>
+  Math.hypot(q9px[(k + 1) % 4].x - q9px[k].x, q9px[(k + 1) % 4].y - q9px[k].y)
+);
+const oppW9 = Math.min(sides9[0], sides9[2]) / Math.max(sides9[0], sides9[2]);
+const oppH9 = Math.min(sides9[1], sides9[3]) / Math.max(sides9[1], sides9[3]);
+let area9 = 0;
+for (let k = 0; k < 4; k++) {
+  const p = q9px[k], q = q9px[(k + 1) % 4];
+  area9 += p.x * q.y - q.x * p.y;
+}
+area9 = Math.abs(area9) * 0.5;
+const trueArea9 = (halfW * 2) * (halfH * 2);
+const areaRatio9 = area9 / trueArea9;
+console.log('TEST 9 SHADOWED ROTATED A4:', {
+  detected: det9.detected,
+  conf: det9.confidence,
+  areaRatio: areaRatio9.toFixed(3),
+  oppW: oppW9.toFixed(3),
+  oppH: oppH9.toFixed(3),
+  paper: classifyPaperSize(det9.corners, W9, H9, 0).label,
+  corners: det9.corners.map((c) => [c.x.toFixed(2), c.y.toFixed(2)]),
+});
+assert.ok(oppW9 > 0.72 && oppH9 > 0.72, `Quad must not collapse into triangle (oppW=${oppW9}, oppH=${oppH9})`);
+assert.ok(areaRatio9 > 0.85 && areaRatio9 < 1.18, `Detected area must match full A4 paper (areaRatio=${areaRatio9})`);
+const paper9 = classifyPaperSize(det9.corners, W9, H9, 0);
+assert.equal(paper9.sizeId, 'A4', `Rotated shadowed sheet must classify as A4, got ${paper9.sizeId}`);
+
 fs.unlinkSync(outFile);
 fs.unlinkSync(outEngine);
 
@@ -180,4 +255,5 @@ console.log('ALL 3D PERSPECTIVE & CORNER DETECTION TESTS PASSED:', {
   tiltedIdCard: `${idCardRes.label} (3D ratio=${idCardRes.measuredRatio.toFixed(3)})`,
   tiltedLetter: `${letterRes.label} (3D ratio=${letterRes.measuredRatio.toFixed(3)})`,
   clutteredScene: `${endToEndPaper.label} (conf=${det.confidence}%)`,
+  shadowedRotatedA4: `${paper9.label} (area=${(areaRatio9 * 100).toFixed(0)}%)`,
 });
