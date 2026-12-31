@@ -1,3 +1,4 @@
+import { estimateRectAspectRatio } from './paperSizes';
 import type {
   FilterAdjustments,
   FilterMode,
@@ -161,10 +162,118 @@ function rdpClosed(ring: Point2D[], epsilon: number): Point2D[] {
 }
 
 /**
+ * Fits a straight line (a*x + b*y + c = 0) via 2D PCA (least-squares perpendicular distance)
+ * to a set of hull points belonging to one side of a document quad.
+ */
+function fitLinePCA(pts: Point2D[]): { a: number; b: number; c: number } | null {
+  if (pts.length < 2) return null;
+  let mx = 0;
+  let my = 0;
+  for (const p of pts) {
+    mx += p.x;
+    my += p.y;
+  }
+  mx /= pts.length;
+  my /= pts.length;
+
+  let sxx = 0;
+  let syy = 0;
+  let sxy = 0;
+  for (const p of pts) {
+    const dx = p.x - mx;
+    const dy = p.y - my;
+    sxx += dx * dx;
+    syy += dy * dy;
+    sxy += dx * dy;
+  }
+  if (sxx + syy < 1e-4) return null;
+
+  // Normal corresponds to eigenvector of smallest eigenvalue of covariance matrix
+  const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  const nx = -Math.sin(theta);
+  const ny = Math.cos(theta);
+  return { a: nx, b: ny, c: -(nx * mx + ny * my) };
+}
+
+function intersectLines(
+  l1: { a: number; b: number; c: number },
+  l2: { a: number; b: number; c: number }
+): Point2D | null {
+  const det = l1.a * l2.b - l2.a * l1.b;
+  if (Math.abs(det) < 1e-4) return null;
+  return {
+    x: (l1.b * l2.c - l2.b * l1.c) / det,
+    y: (l2.a * l1.c - l1.a * l2.c) / det,
+  };
+}
+
+/**
+ * Refines a rough 4-point quad by fitting straight lines along each side of the hull
+ * and intersecting adjacent lines (recovers sharp corners even if paper corners are curled).
+ */
+function refineQuadByEdgeLines(
+  quad: QuadCorners,
+  hull: Point2D[],
+  w: number,
+  h: number
+): QuadCorners | null {
+  const sideBuckets: Point2D[][] = [[], [], [], []];
+  const maxDist = Math.max(4, Math.min(w, h) * 0.04);
+
+  for (const p of hull) {
+    let bestSide = -1;
+    let bestD = maxDist;
+    for (let s = 0; s < 4; s++) {
+      const a = quad[s];
+      const b = quad[(s + 1) % 4];
+      const d = perpDist(p, a, b);
+      // Ignore points very close to corners so rounded corners don't tilt the line fit
+      const dA = Math.hypot(p.x - a.x, p.y - a.y);
+      const dB = Math.hypot(p.x - b.x, p.y - b.y);
+      const sideLen = Math.hypot(b.x - a.x, b.y - a.y);
+      if (d < bestD && dA > sideLen * 0.08 && dB > sideLen * 0.08) {
+        bestD = d;
+        bestSide = s;
+      }
+    }
+    if (bestSide >= 0) sideBuckets[bestSide].push(p);
+  }
+
+  const lines = sideBuckets.map((pts, s) =>
+    pts.length >= 3 ? fitLinePCA(pts) : fitLinePCA([quad[s], quad[(s + 1) % 4]])
+  );
+  if (lines.some((l) => l === null)) return null;
+
+  const refined: Point2D[] = [];
+  for (let i = 0; i < 4; i++) {
+    const inter = intersectLines(lines[(i + 3) % 4]!, lines[i]!);
+    if (!inter) return null;
+    // Reject wild intersections far outside the original corner or image frame
+    const jump = Math.hypot(inter.x - quad[i].x, inter.y - quad[i].y);
+    if (
+      jump > Math.min(w, h) * 0.14 ||
+      inter.x < -w * 0.05 ||
+      inter.x > w * 1.05 ||
+      inter.y < -h * 0.05 ||
+      inter.y > h * 1.05
+    ) {
+      return null;
+    }
+    refined.push({
+      x: Math.max(0, Math.min(w, inter.x)),
+      y: Math.max(0, Math.min(h, inter.y)),
+    });
+  }
+
+  const ordered = orderCorners(refined);
+  return isValidQuadAngles(ordered) ? ordered : null;
+}
+
+/**
  * Fits 4 dominant edges on a hull/point set by rotating coordinate axes and finding extremal quad.
  */
-function findBestQuadFromHull(hull: Point2D[]): Point2D[][] {
-  const candidates: Point2D[][] = [];
+function findBestQuadFromHull(hull: Point2D[], w: number, h: number): QuadCorners[] {
+  const candidates: QuadCorners[] = [];
   if (hull.length < 4) return candidates;
 
   // Compute perimeter for epsilon sweep
@@ -175,15 +284,23 @@ function findBestQuadFromHull(hull: Point2D[]): Point2D[][] {
     perim += Math.hypot(q.x - p.x, q.y - p.y);
   }
 
-  for (let frac = 0.012; frac <= 0.14; frac += 0.012) {
+  const pushUniqueQuad = (raw: Point2D[]) => {
+    const ordered = orderCorners(raw);
+    if (!isValidQuadAngles(ordered)) return;
+    candidates.push(ordered);
+    const refined = refineQuadByEdgeLines(ordered, hull, w, h);
+    if (refined) candidates.push(refined);
+  };
+
+  for (let frac = 0.012; frac <= 0.14; frac += 0.016) {
     const approx = rdpClosed(hull, perim * frac);
     if (approx.length === 4) {
-      candidates.push(approx);
+      pushUniqueQuad(approx);
     }
   }
 
-  // Also test rotated bounding diamond / sum-diff extremal corners (fast & resilient to curved corners)
-  for (let deg = -20; deg <= 20; deg += 10) {
+  // Full rotation sweep 0°..75° (step 15°) for strongly tilted sheets
+  for (let deg = 0; deg <= 75; deg += 15) {
     const rad = (deg * Math.PI) / 180;
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
@@ -203,7 +320,7 @@ function findBestQuadFromHull(hull: Point2D[]): Point2D[][] {
     }
     const unique = new Set([tl, tr, br, bl]);
     if (unique.size === 4) {
-      candidates.push([tl, tr, br, bl]);
+      pushUniqueQuad([tl, tr, br, bl]);
     }
   }
 
@@ -236,43 +353,17 @@ export interface DetectionOutcome {
 }
 
 /**
- * Automatically detects the 4 corners of a paper document in an image or video frame.
+ * Core document corner detection operating directly on RGBA pixel data (usable in both browser & Node tests).
  */
-export function detectDocumentCorners(
-  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
+export function detectDocumentCornersFromRgba(
+  data: Uint8ClampedArray | Uint8Array,
+  w: number,
+  h: number
 ): DetectionOutcome {
-  const srcW =
-    source instanceof HTMLVideoElement
-      ? source.videoWidth
-      : source instanceof HTMLImageElement
-        ? source.naturalWidth || source.width
-        : source.width;
-  const srcH =
-    source instanceof HTMLVideoElement
-      ? source.videoHeight
-      : source instanceof HTMLImageElement
-        ? source.naturalHeight || source.height
-        : source.height;
-
-  if (!srcW || !srcH) {
+  const n = w * h;
+  if (w < 32 || h < 32) {
     return { detected: false, confidence: 0, corners: DEFAULT_CORNERS };
   }
-
-  const maxDim = 360;
-  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-  const w = Math.max(48, Math.round(srcW * scale));
-  const h = Math.max(48, Math.round(srcH * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return { detected: false, confidence: 0, corners: DEFAULT_CORNERS };
-
-  ctx.drawImage(source, 0, 0, w, h);
-  const imgData = ctx.getImageData(0, 0, w, h);
-  const data = imgData.data;
-  const n = w * h;
 
   // Luminance & Saturation maps
   const lum = new Float32Array(n);
@@ -323,7 +414,7 @@ export function detectDocumentCorners(
     }
   }
 
-  // Sobel gradient on blurred luminance + color edge boost
+  // Sobel gradient on blurred luminance + color saturation edge boost
   const grad = new Float32Array(n);
   let gradSum = 0;
   for (let y = 1; y < h - 1; y++) {
@@ -351,14 +442,16 @@ export function detectDocumentCorners(
   const meanGrad = gradSum / n;
   const candidateQuads: QuadCorners[] = [];
 
-  // Strategy 1: Bright paper region segmentation (Otsu + percentile thresholds)
+  // Paper whiteness score: bright & low saturation (paper is usually neutral bright)
+  const scoreMap = new Float32Array(n);
   const hist = new Int32Array(256);
   for (let i = 0; i < n; i++) {
-    const v = Math.max(0, Math.min(255, Math.round(blur[i] - sat[i] * 0.25)));
-    hist[v]++;
+    const sc = Math.max(0, Math.min(255, blur[i] - sat[i] * 0.28));
+    scoreMap[i] = sc;
+    hist[Math.round(sc)]++;
   }
 
-  // Otsu threshold
+  // Otsu threshold + percentiles (60%, 72%, 82%)
   let sumTotal = 0;
   for (let t = 0; t < 256; t++) sumTotal += t * hist[t];
   let sumB = 0;
@@ -380,15 +473,35 @@ export function detectDocumentCorners(
     }
   }
 
-  const thresholds = [
+  const percentileThresh = (frac: number): number => {
+    let acc = 0;
+    const target = n * frac;
+    for (let t = 0; t < 256; t++) {
+      acc += hist[t];
+      if (acc >= target) return t;
+    }
+    return 180;
+  };
+
+  const rawThresholds = [
     otsuThresh,
-    Math.min(230, otsuThresh + 18),
+    Math.min(235, otsuThresh + 18),
     Math.max(85, otsuThresh - 18),
+    percentileThresh(0.6),
+    percentileThresh(0.72),
+    percentileThresh(0.82),
   ];
+  const thresholds: number[] = [];
+  for (const t of rawThresholds) {
+    if (!thresholds.some((e) => Math.abs(e - t) < 8)) thresholds.push(t);
+  }
 
   const labels = new Int32Array(n);
   const queue = new Int32Array(n);
+  const dxs = [-1, 1, 0, 0];
+  const dys = [0, 0, -1, 1];
 
+  // Strategy 1: Bright paper region segmentation (bounds-safe BFS, handles single-edge contact)
   for (const thresh of thresholds) {
     labels.fill(0);
     let compId = 0;
@@ -398,8 +511,7 @@ export function detectDocumentCorners(
     for (let y = 2; y < h - 2; y += 2) {
       for (let x = 2; x < w - 2; x += 2) {
         const idx = y * w + x;
-        const score = blur[idx] - sat[idx] * 0.25;
-        if (labels[idx] !== 0 || score < thresh) continue;
+        if (labels[idx] !== 0 || scoreMap[idx] < thresh) continue;
 
         compId++;
         let head = 0;
@@ -407,24 +519,25 @@ export function detectDocumentCorners(
         queue[tail++] = idx;
         labels[idx] = compId;
         const boundary: Point2D[] = [];
-        let borderHits = 0;
+        let edgeTouches = 0;
 
         while (head < tail) {
           const cur = queue[head++];
           const cx = cur % w;
           const cy = (cur - cx) / w;
-          if (cx <= 1 || cx >= w - 2 || cy <= 1 || cy >= h - 2) {
-            borderHits++;
-          }
+          const atBorder = cx === 0 || cx === w - 1 || cy === 0 || cy === h - 1;
+          if (atBorder) edgeTouches++;
 
-          let isEdge = false;
-          const nbs = [cur - 1, cur + 1, cur - w, cur + w];
-          for (const nb of nbs) {
-            const nx = nb % w;
-            const ny = (nb - nx) / w;
-            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-            const nbScore = blur[nb] - sat[nb] * 0.25;
-            if (nbScore >= thresh) {
+          let isEdge = atBorder;
+          for (let d = 0; d < 4; d++) {
+            const nx = cx + dxs[d];
+            const ny = cy + dys[d];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) {
+              isEdge = true;
+              continue;
+            }
+            const nb = ny * w + nx;
+            if (scoreMap[nb] >= thresh) {
               if (labels[nb] === 0) {
                 labels[nb] = compId;
                 queue[tail++] = nb;
@@ -439,12 +552,13 @@ export function detectDocumentCorners(
         }
 
         const areaFrac = tail / n;
-        // Must be a meaningful document region and not just the entire background
+        // Reject full-frame background flood while still allowing sheets close to one edge
+        const borderRatio = edgeTouches / Math.max(1, 2 * (w + h));
         if (
           tail > bestCompSize &&
-          areaFrac > 0.08 &&
+          areaFrac > 0.06 &&
           areaFrac < 0.94 &&
-          borderHits < tail * 0.08 &&
+          borderRatio < 0.7 &&
           boundary.length >= 16
         ) {
           bestCompSize = tail;
@@ -455,89 +569,195 @@ export function detectDocumentCorners(
 
     if (bestPts.length >= 12) {
       const hull = convexHull(bestPts);
-      for (const q of findBestQuadFromHull(hull)) {
-        const ordered = orderCorners(q);
-        if (isValidQuadAngles(ordered)) {
-          candidateQuads.push(ordered);
-        }
+      for (const q of findBestQuadFromHull(hull, w, h)) {
+        candidateQuads.push(q);
       }
     }
   }
 
-  // Strategy 2: High-gradient edge cluster hull (works for dark papers on light desks too!)
-  const edgeThresh = Math.max(14, meanGrad * 1.9);
-  const edgePts: Point2D[] = [];
-  for (let y = 3; y < h - 3; y += 2) {
-    for (let x = 3; x < w - 3; x += 2) {
-      if (grad[y * w + x] >= edgeThresh) {
-        edgePts.push({ x, y });
-      }
-    }
-  }
-  if (edgePts.length >= 24 && edgePts.length < n * 0.35) {
-    // Trim extreme outer 3% outliers using bounding quantiles before hull
-    const xs = edgePts.map((p) => p.x).sort((a, b) => a - b);
-    const ys = edgePts.map((p) => p.y).sort((a, b) => a - b);
-    const xLo = xs[Math.floor(xs.length * 0.02)];
-    const xHi = xs[Math.floor(xs.length * 0.98)];
-    const yLo = ys[Math.floor(ys.length * 0.02)];
-    const yHi = ys[Math.floor(ys.length * 0.98)];
-    const filteredEdges = edgePts.filter(
-      (p) => p.x >= xLo && p.x <= xHi && p.y >= yLo && p.y <= yHi
-    );
-    if (filteredEdges.length >= 16) {
-      const hull = convexHull(filteredEdges);
-      for (const q of findBestQuadFromHull(hull)) {
-        const ordered = orderCorners(q);
-        if (isValidQuadAngles(ordered)) {
-          candidateQuads.push(ordered);
-        }
+  // Strategy 2: Dilated connected-component edges (isolates paper outline from cluttered desk/trees!)
+  const edgeMask = new Uint8Array(n);
+  const edgeThresh = Math.max(15, meanGrad * 1.95);
+  for (let y = 2; y < h - 2; y++) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x++) {
+      if (grad[row + x] >= edgeThresh) {
+        edgeMask[row + x] = 1;
+        edgeMask[row + x - 1] = 1;
+        edgeMask[row + x + 1] = 1;
+        edgeMask[row - w + x] = 1;
+        edgeMask[row + w + x] = 1;
       }
     }
   }
 
-  // Score every candidate quad by edge gradient support along its 4 sides + area sanity
+  labels.fill(0);
+  let edgeCompId = 0;
+  let bestEdgeHullArea = 0;
+  let bestEdgePts: Point2D[] = [];
+
+  for (let y = 2; y < h - 2; y += 2) {
+    for (let x = 2; x < w - 2; x += 2) {
+      const idx = y * w + x;
+      if (!edgeMask[idx] || labels[idx] !== 0) continue;
+
+      edgeCompId++;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = idx;
+      labels[idx] = edgeCompId;
+      let minX = x, maxX = x, minY = y, maxY = y;
+      const compPts: Point2D[] = [];
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % w;
+        const cy = (cur - cx) / w;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        if (tail % 3 === 0) compPts.push({ x: cx, y: cy });
+
+        for (let d = 0; d < 4; d++) {
+          const nx = cx + dxs[d];
+          const ny = cy + dys[d];
+          if (nx < 1 || nx >= w - 1 || ny < 1 || ny >= h - 1) continue;
+          const nb = ny * w + nx;
+          if (edgeMask[nb] && labels[nb] === 0) {
+            labels[nb] = edgeCompId;
+            queue[tail++] = nb;
+          }
+        }
+      }
+
+      const bboxAreaFrac = ((maxX - minX) * (maxY - minY)) / n;
+      // Ignore tiny clutter (leaves/icons) and full-frame border noise
+      if (tail >= 80 && bboxAreaFrac > 0.09 && bboxAreaFrac < 0.94 && bboxAreaFrac > bestEdgeHullArea) {
+        bestEdgeHullArea = bboxAreaFrac;
+        bestEdgePts = compPts;
+      }
+    }
+  }
+
+  if (bestEdgePts.length >= 16) {
+    const hull = convexHull(bestEdgePts);
+    for (const q of findBestQuadFromHull(hull, w, h)) {
+      candidateQuads.push(q);
+    }
+  }
+
+  // Score every candidate quad by edge gradient + inside-vs-outside brightness contrast + paper-ratio prior
   let bestQuad: QuadCorners | null = null;
   let bestScore = 0;
 
-  const sampleSideGrad = (a: Point2D, b: Point2D): number => {
+  const sampleSideMetrics = (
+    a: Point2D,
+    b: Point2D,
+    centroid: Point2D
+  ): { edgeSupport: number; contrastBonus: number } => {
     const samples = 28;
-    let total = 0;
+    let totalGrad = 0;
     let hits = 0;
+    let insideLumSum = 0;
+    let outsideLumSum = 0;
+    let pairCount = 0;
+
+    // Outward unit normal relative to quad centroid
+    const ex = b.x - a.x;
+    const ey = b.y - a.y;
+    const eLen = Math.hypot(ex, ey) || 1;
+    let nx = -ey / eLen;
+    let ny = ex / eLen;
+    const mx = (a.x + b.x) * 0.5;
+    const my = (a.y + b.y) * 0.5;
+    if ((mx - centroid.x) * nx + (my - centroid.y) * ny < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+
     for (let s = 1; s < samples; s++) {
       const t = s / samples;
-      const sx = Math.round(a.x + (b.x - a.x) * t);
-      const sy = Math.round(a.y + (b.y - a.y) * t);
+      const sx = a.x + ex * t;
+      const sy = a.y + ey * t;
+      const ix = Math.round(sx);
+      const iy = Math.round(sy);
+
       let localMax = 0;
       for (let dy = -2; dy <= 2; dy++) {
-        const yy = Math.max(1, Math.min(h - 2, sy + dy));
+        const yy = Math.max(1, Math.min(h - 2, iy + dy));
         for (let dx = -2; dx <= 2; dx++) {
-          const xx = Math.max(1, Math.min(w - 2, sx + dx));
+          const xx = Math.max(1, Math.min(w - 2, ix + dx));
           const g = grad[yy * w + xx];
           if (g > localMax) localMax = g;
         }
       }
-      total += localMax;
+      totalGrad += localMax;
       if (localMax >= Math.max(10, meanGrad * 1.15)) hits++;
+
+      const inX = Math.round(sx - nx * 6);
+      const inY = Math.round(sy - ny * 6);
+      const outX = Math.round(sx + nx * 6);
+      const outY = Math.round(sy + ny * 6);
+      if (
+        inX >= 0 && inX < w && inY >= 0 && inY < h &&
+        outX >= 0 && outX < w && outY >= 0 && outY < h
+      ) {
+        insideLumSum += blur[inY * w + inX];
+        outsideLumSum += blur[outY * w + outX];
+        pairCount++;
+      }
     }
-    const avgG = total / (samples - 1);
+
+    const avgG = totalGrad / (samples - 1);
     const coverage = hits / (samples - 1);
-    return avgG * (0.4 + 0.6 * coverage);
+    const edgeSupport = avgG * (0.4 + 0.6 * coverage);
+    const contrastDiff = pairCount > 0 ? Math.abs(insideLumSum - outsideLumSum) / pairCount : 0;
+    const contrastBonus = Math.min(1.35, 1 + contrastDiff / 140);
+    return { edgeSupport, contrastBonus };
   };
 
   for (const q of candidateQuads) {
     const areaFrac = polygonArea(q) / n;
-    if (areaFrac < 0.08 || areaFrac > 0.96) continue;
+    if (areaFrac < 0.06 || areaFrac > 0.96) continue;
 
-    const s0 = sampleSideGrad(q[0], q[1]);
-    const s1 = sampleSideGrad(q[1], q[2]);
-    const s2 = sampleSideGrad(q[2], q[3]);
-    const s3 = sampleSideGrad(q[3], q[0]);
+    const centroid: Point2D = {
+      x: (q[0].x + q[1].x + q[2].x + q[3].x) * 0.25,
+      y: (q[0].y + q[1].y + q[2].y + q[3].y) * 0.25,
+    };
 
-    // Geometric mean rewards quads where ALL 4 edges align with real image edges
-    const edgeScore = Math.pow((s0 + 1) * (s1 + 1) * (s2 + 1) * (s3 + 1), 0.25);
-    const areaFactor = Math.pow(areaFrac, 0.35);
-    const totalScore = edgeScore * areaFactor;
+    const m0 = sampleSideMetrics(q[0], q[1], centroid);
+    const m1 = sampleSideMetrics(q[1], q[2], centroid);
+    const m2 = sampleSideMetrics(q[2], q[3], centroid);
+    const m3 = sampleSideMetrics(q[3], q[0], centroid);
+
+    const edgeScore = Math.pow(
+      (m0.edgeSupport + 1) * (m1.edgeSupport + 1) * (m2.edgeSupport + 1) * (m3.edgeSupport + 1),
+      0.25
+    );
+    const contrastFactor = Math.pow(
+      m0.contrastBonus * m1.contrastBonus * m2.contrastBonus * m3.contrastBonus,
+      0.25
+    );
+    const areaFactor = Math.pow(areaFrac, 0.3);
+
+    // Gentle bonus if the 3D aspect ratio matches a real standard paper/card (A4, Letter, ID_CARD)
+    const normQ: QuadCorners = [
+      { x: clamp01(q[0].x / w), y: clamp01(q[0].y / h) },
+      { x: clamp01(q[1].x / w), y: clamp01(q[1].y / h) },
+      { x: clamp01(q[2].x / w), y: clamp01(q[2].y / h) },
+      { x: clamp01(q[3].x / w), y: clamp01(q[3].y / h) },
+    ];
+    const ratioWH = estimateRectAspectRatio(normQ, w, h).ratioWH;
+    const longShort = ratioWH >= 1 ? ratioWH : 1 / Math.max(0.05, ratioWH);
+    const minStdDiff = Math.min(
+      Math.abs(longShort - 1.4142),
+      Math.abs(longShort - 1.5858),
+      Math.abs(longShort - 1.2941)
+    );
+    const paperPrior = minStdDiff < 0.08 ? 1.08 : 1.0;
+
+    const totalScore = edgeScore * contrastFactor * areaFactor * paperPrior;
 
     if (totalScore > bestScore) {
       bestScore = totalScore;
@@ -545,7 +765,7 @@ export function detectDocumentCorners(
     }
   }
 
-  if (!bestQuad || bestScore < Math.max(7.5, meanGrad * 0.72)) {
+  if (!bestQuad || bestScore < Math.max(8.0, meanGrad * 0.72)) {
     return { detected: false, confidence: 0, corners: DEFAULT_CORNERS };
   }
 
@@ -556,12 +776,53 @@ export function detectDocumentCorners(
     { x: clamp01(bestQuad[3].x / w), y: clamp01(bestQuad[3].y / h) },
   ];
 
-  const confidence = Math.round(Math.max(60, Math.min(99, (bestScore / Math.max(12, meanGrad * 1.6)) * 78)));
+  const confidence = Math.round(
+    Math.max(60, Math.min(99, (bestScore / Math.max(12, meanGrad * 1.75)) * 78))
+  );
   return {
     detected: true,
     confidence,
     corners: normalized,
   };
+}
+
+/**
+ * Automatically detects the 4 corners of a paper document in an image or video frame.
+ */
+export function detectDocumentCorners(
+  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
+): DetectionOutcome {
+  const srcW =
+    source instanceof HTMLVideoElement
+      ? source.videoWidth
+      : source instanceof HTMLImageElement
+        ? source.naturalWidth || source.width
+        : source.width;
+  const srcH =
+    source instanceof HTMLVideoElement
+      ? source.videoHeight
+      : source instanceof HTMLImageElement
+        ? source.naturalHeight || source.height
+        : source.height;
+
+  if (!srcW || !srcH) {
+    return { detected: false, confidence: 0, corners: DEFAULT_CORNERS };
+  }
+
+  const maxDim = 360;
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const w = Math.max(48, Math.round(srcW * scale));
+  const h = Math.max(48, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { detected: false, confidence: 0, corners: DEFAULT_CORNERS };
+
+  ctx.drawImage(source, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  return detectDocumentCornersFromRgba(imgData.data, w, h);
 }
 
 /**
@@ -677,6 +938,7 @@ export function warpPerspective(
 
   let outW = Math.max(60, Math.round(Math.max(topW, botW)));
   let outH = Math.max(60, Math.round(Math.max(leftH, rightH)));
+  const area = outW * outH;
 
   if (options.targetRatio && options.targetRatio > 0) {
     // targetRatio applies to final rotated orientation; adjust pre-rotation W/H accordingly
@@ -684,9 +946,14 @@ export function warpPerspective(
       rotation === 90 || rotation === 270
         ? 1 / options.targetRatio
         : options.targetRatio;
-    const area = outW * outH;
     outW = Math.max(60, Math.round(Math.sqrt(area * preRotRatio)));
     outH = Math.max(60, Math.round(outW / preRotRatio));
+  } else {
+    // Use 3D perspective-corrected aspect ratio so tilted sheets never warp flat/wide
+    const est3d = estimateRectAspectRatio(corners, srcW, srcH);
+    const ratio = Math.max(0.2, Math.min(5, est3d.ratioWH));
+    outW = Math.max(60, Math.round(Math.sqrt(area * ratio)));
+    outH = Math.max(60, Math.round(outW / ratio));
   }
 
   if (Math.max(outW, outH) > maxDim) {

@@ -113,15 +113,28 @@ function dist(ax: number, ay: number, bx: number, by: number): number {
   return Math.hypot(bx - ax, by - ay);
 }
 
+function det3(
+  a: [number, number, number],
+  b: [number, number, number],
+  c: [number, number, number]
+): number {
+  return (
+    a[0] * (b[1] * c[2] - b[2] * c[1]) -
+    a[1] * (b[0] * c[2] - b[2] * c[0]) +
+    a[2] * (b[0] * c[1] - b[1] * c[0])
+  );
+}
+
 /**
- * Estimates the true aspect ratio (width / height) of a planar rectangle
- * photographed under perspective distortion (Zhang / Whitehouse planar homography estimator).
+ * Estimates the true 3D physical aspect ratio (width / height) of a planar rectangle
+ * photographed under perspective distortion (Zhang & Whitehouse planar homography estimator
+ * with smartphone focal-length prior for single-axis pitch/yaw tilt).
  */
 export function estimateRectAspectRatio(
   corners: QuadCorners,
   imgWidth: number,
   imgHeight: number
-): { widthPx: number; heightPx: number; ratioWH: number } {
+): { widthPx: number; heightPx: number; ratioWH: number; perspectiveCorrected: boolean } {
   const pts = corners.map((c) => ({
     x: c.x * imgWidth,
     y: c.y * imgHeight,
@@ -137,7 +150,7 @@ export function estimateRectAspectRatio(
   const avgH = Math.max(1, (leftH + rightH) * 0.5);
   const rawRatio = avgW / avgH;
 
-  // Perspective 3D focal-plane correction when opposite edges converge strongly
+  // Optical center approximation
   const cx = imgWidth * 0.5;
   const cy = imgHeight * 0.5;
 
@@ -150,55 +163,59 @@ export function estimateRectAspectRatio(
   const m4x = br.x - cx;
   const m4y = br.y - cy;
 
-  // Compute k2, k3 from m4 = k2*m2 + k3*m3 - m1 (in homogeneous plane up to scale)
-  // Using 3x3 cross products:
-  // [m1, m2, m3] in homogeneous coords (x, y, 1)
-  const det = (a: [number, number, number], b: [number, number, number], c: [number, number, number]) =>
-    a[0] * (b[1] * c[2] - b[2] * c[1]) -
-    a[1] * (b[0] * c[2] - b[2] * c[0]) +
-    a[2] * (b[0] * c[1] - b[1] * c[0]);
-
   const v1: [number, number, number] = [m1x, m1y, 1];
   const v2: [number, number, number] = [m2x, m2y, 1];
   const v3: [number, number, number] = [m3x, m3y, 1];
   const v4: [number, number, number] = [m4x, m4y, 1];
 
-  const d123 = det(v1, v2, v3);
-  if (Math.abs(d123) > 1e-4) {
-    const k2 = det(v1, v4, v3) / d123;
-    const k3 = det(v1, v2, v4) / d123;
+  // Solve k2*v2 + k3*v3 - k4*v4 = v1 (correct Zhang & Whitehouse denominators!)
+  const denom2 = det3(v2, v4, v3);
+  const denom3 = det3(v3, v4, v2);
 
-    // Focal length squared estimate from orthogonality of paper corners
-    if (Math.abs(k2 - 1) > 0.03 && Math.abs(k3 - 1) > 0.03) {
-      const num = -(
-        (k2 * m2x - m1x) * (k3 * m3x - m1x) +
-        (k2 * m2y - m1y) * (k3 * m3y - m1y)
-      );
-      const denom = (k2 - 1) * (k3 - 1);
-      const f2 = num / denom;
+  if (Math.abs(denom2) > 1e-3 && Math.abs(denom3) > 1e-3) {
+    const k2 = det3(v1, v4, v3) / denom2;
+    const k3 = det3(v1, v4, v2) / denom3;
 
-      // Typical camera focal length squared in pixels lies in [0.4*D^2, 6*D^2]
-      const diag = Math.hypot(imgWidth, imgHeight);
-      if (f2 > 0.25 * diag * diag && f2 < 9 * diag * diag) {
-        const wSq =
-          Math.pow(k2 * m2x - m1x, 2) +
-          Math.pow(k2 * m2y - m1y, 2) +
-          Math.pow(k2 - 1, 2) * f2;
-        const hSq =
-          Math.pow(k3 * m3x - m1x, 2) +
-          Math.pow(k3 * m3y - m1y, 2) +
-          Math.pow(k3 - 1, 2) * f2;
+    // Positive finite depth ratios are required for a physically valid quadrilateral
+    if (k2 > 0.2 && k2 < 5.0 && k3 > 0.2 && k3 < 5.0) {
+      const tiltStrength = Math.max(Math.abs(k2 - 1), Math.abs(k3 - 1));
+      if (tiltStrength > 0.025) {
+        const diag = Math.hypot(imgWidth, imgHeight);
+        // Smartphone main camera prior (~26-28mm full-frame equiv => f ≈ 0.85 * max(W, H))
+        const fPrior = 0.85 * Math.max(imgWidth, imgHeight);
+        const f2Prior = fPrior * fPrior;
+        let f2 = f2Prior;
 
-        if (wSq > 0 && hSq > 0) {
-          const perspRatio = Math.sqrt(wSq / hSq);
-          // Only trust perspective estimate if within sensible range of rawRatio (avoids degenerate extremes)
-          if (perspRatio > rawRatio * 0.65 && perspRatio < rawRatio * 1.45) {
-            // Blend 65% perspective-corrected + 35% average edge ratio for stability
-            const blended = perspRatio * 0.65 + rawRatio * 0.35;
+        // When both opposite edge pairs converge meaningfully, estimate focal length from orthogonality
+        if (Math.abs(k2 - 1) > 0.06 && Math.abs(k3 - 1) > 0.06) {
+          const num = -(
+            (k2 * m2x - m1x) * (k3 * m3x - m1x) +
+            (k2 * m2y - m1y) * (k3 * m3y - m1y)
+          );
+          const denom = (k2 - 1) * (k3 - 1);
+          const f2Orth = num / denom;
+          if (f2Orth > 0.2 * diag * diag && f2Orth < 6.0 * diag * diag) {
+            // Smoothly blend orthogonality estimate with smartphone focal prior for stability
+            const weightOrth = Math.min(0.75, (Math.min(Math.abs(k2 - 1), Math.abs(k3 - 1)) - 0.04) * 4);
+            f2 = f2Orth * Math.max(0.2, weightOrth) + f2Prior * (1 - Math.max(0.2, weightOrth));
+          }
+        }
+
+        const f = Math.sqrt(f2);
+        const w3d = Math.hypot(k2 * m2x - m1x, k2 * m2y - m1y, (k2 - 1) * f);
+        const h3d = Math.hypot(k3 * m3x - m1x, k3 * m3y - m1y, (k3 - 1) * f);
+
+        if (w3d > 1e-2 && h3d > 1e-2) {
+          const perspRatio = w3d / h3d;
+          // Reject degenerate spikes while allowing strong pitch corrections (e.g. 40-50 deg tilt)
+          if (perspRatio > rawRatio * 0.45 && perspRatio < rawRatio * 2.15) {
+            // Scale output pixel estimate preserving max physical visual scale
+            const outW = Math.max(avgW, Math.min(topW, bottomW) * 1.04);
             return {
-              widthPx: avgW,
-              heightPx: avgW / blended,
-              ratioWH: blended,
+              widthPx: outW,
+              heightPx: outW / perspRatio,
+              ratioWH: perspRatio,
+              perspectiveCorrected: true,
             };
           }
         }
@@ -210,6 +227,7 @@ export function estimateRectAspectRatio(
     widthPx: avgW,
     heightPx: avgH,
     ratioWH: rawRatio,
+    perspectiveCorrected: false,
   };
 }
 
@@ -228,6 +246,15 @@ export function classifyPaperSize(
   const orientation: 'portrait' | 'landscape' = rotatedRatioWH <= 1.02 ? 'portrait' : 'landscape';
   const r = rotatedRatioWH >= 1 ? rotatedRatioWH : 1 / Math.max(0.05, rotatedRatioWH);
 
+  // Compute approximate normalized quad area (helps distinguish small ID cards from Legal sheets)
+  let area2 = 0;
+  for (let i = 0; i < 4; i++) {
+    const p = corners[i];
+    const q = corners[(i + 1) % 4];
+    area2 += p.x * q.y - q.x * p.y;
+  }
+  const areaFrac = Math.abs(area2) * 0.5;
+
   // Receipt / Extra-long strip
   if (r > 1.82) {
     return {
@@ -243,14 +270,11 @@ export function classifyPaperSize(
     };
   }
 
-  // Evaluate similarity against physical paper standards
-  // ISO A-series (A4, A5, A3) and B5 all share ~1.414..1.42 ratio.
-  // Portrait midpoint between A4 (1.414) and Legal (1.647) is 1.530;
-  // Landscape midpoint between A4 (1.414) and ID_CARD (1.586) is 1.500.
-  const a4Upper = orientation === 'portrait' ? 1.525 : 1.499;
-  if (r > 1.335 && r <= a4Upper) {
-    const diff = Math.abs(r - 1.4142);
-    const conf = Math.round(Math.max(75, Math.min(99, 99 - diff * 220)));
+  // ISO A-series (A4, A5, A3) and B5 all share ~1.414..1.420 ratio
+  const a4Upper = orientation === 'portrait' ? 1.51 : 1.495;
+  if (r >= 1.34 && r <= a4Upper) {
+    const diff = Math.abs(r - PAPER_SPECS.A4.standardRatio);
+    const conf = Math.round(Math.max(78, Math.min(99, 99 - diff * 210)));
     return {
       sizeId: 'A4',
       label: `A4 ${orientation === 'portrait' ? 'Dọc' : 'Ngang'} (210 × 297 mm)`,
@@ -265,9 +289,9 @@ export function classifyPaperSize(
   }
 
   // US Letter (1.2941)
-  if (r >= 1.18 && r <= 1.335) {
+  if (r >= 1.20 && r < 1.34) {
     const diff = Math.abs(r - PAPER_SPECS.Letter.standardRatio);
-    const conf = Math.round(Math.max(70, Math.min(97, 97 - diff * 220)));
+    const conf = Math.round(Math.max(72, Math.min(97, 97 - diff * 220)));
     return {
       sizeId: 'Letter',
       label: `Letter ${orientation === 'portrait' ? 'Dọc' : 'Ngang'} (216 × 279 mm)`,
@@ -281,14 +305,13 @@ export function classifyPaperSize(
     };
   }
 
-  // ID Card (1.5858) vs Legal (1.6471) vs Business Card (1.6667)
+  // ID Card (1.5858) vs Business Card (1.6667) vs Legal (1.6471)
   if (r > a4Upper && r <= 1.82) {
     if (orientation === 'landscape') {
-      // Landscape cards are overwhelmingly CCCD / Bank card or Business card
       const diffId = Math.abs(r - PAPER_SPECS.ID_CARD.standardRatio);
       const diffBiz = Math.abs(r - PAPER_SPECS.BUSINESS_CARD.standardRatio);
       if (diffId <= diffBiz + 0.015) {
-        const conf = Math.round(Math.max(74, Math.min(98, 98 - diffId * 180)));
+        const conf = Math.round(Math.max(76, Math.min(98, 98 - diffId * 180)));
         return {
           sizeId: 'ID_CARD',
           label: 'CCCD / Thẻ ID (85.6 × 54 mm)',
@@ -298,10 +321,10 @@ export function classifyPaperSize(
           measuredRatio: r,
           standardRatio: PAPER_SPECS.ID_CARD.standardRatio,
           confidence: conf,
-          alternatives: ['BUSINESS_CARD', 'Legal'],
+          alternatives: ['BUSINESS_CARD', 'A4'],
         };
       }
-      const conf = Math.round(Math.max(72, Math.min(96, 96 - diffBiz * 160)));
+      const conf = Math.round(Math.max(74, Math.min(96, 96 - diffBiz * 160)));
       return {
         sizeId: 'BUSINESS_CARD',
         label: 'Danh thiếp (90 × 54 mm)',
@@ -313,22 +336,38 @@ export function classifyPaperSize(
         confidence: conf,
         alternatives: ['ID_CARD', 'Legal'],
       };
-    } else {
-      // Portrait tall document -> Legal or portrait ID/Card
-      const diffLegal = Math.abs(r - PAPER_SPECS.Legal.standardRatio);
-      const conf = Math.round(Math.max(72, Math.min(96, 96 - diffLegal * 170)));
+    }
+
+    // Portrait: recognize ID_CARD when close to 1.586 (especially smaller card captures)
+    if (r <= 1.615 && areaFrac < 0.55) {
+      const diffId = Math.abs(r - PAPER_SPECS.ID_CARD.standardRatio);
+      const conf = Math.round(Math.max(74, Math.min(96, 96 - diffId * 180)));
       return {
-        sizeId: 'Legal',
-        label: 'Legal Dọc (216 × 356 mm)',
-        widthMm: 215.9,
-        heightMm: 355.6,
+        sizeId: 'ID_CARD',
+        label: 'CCCD / Thẻ ID Dọc (54 × 85.6 mm)',
+        widthMm: 53.98,
+        heightMm: 85.6,
         orientation: 'portrait',
         measuredRatio: r,
-        standardRatio: PAPER_SPECS.Legal.standardRatio,
+        standardRatio: PAPER_SPECS.ID_CARD.standardRatio,
         confidence: conf,
-        alternatives: ['A4', 'ID_CARD'],
+        alternatives: ['Legal', 'A4'],
       };
     }
+
+    const diffLegal = Math.abs(r - PAPER_SPECS.Legal.standardRatio);
+    const conf = Math.round(Math.max(74, Math.min(96, 96 - diffLegal * 170)));
+    return {
+      sizeId: 'Legal',
+      label: 'Legal Dọc (216 × 356 mm)',
+      widthMm: 215.9,
+      heightMm: 355.6,
+      orientation: 'portrait',
+      measuredRatio: r,
+      standardRatio: PAPER_SPECS.Legal.standardRatio,
+      confidence: conf,
+      alternatives: ['ID_CARD', 'A4'],
+    };
   }
 
   // Fallback near square or custom ratio
@@ -347,12 +386,27 @@ export function classifyPaperSize(
 
 export function getTargetAspectRatio(
   paperSize: PaperSizeId,
-  detected: PaperDetectionResult
+  detected: PaperDetectionResult,
+  lockStandardRatio = true
 ): number | undefined {
-  if (paperSize === 'auto' || paperSize === 'RECEIPT') {
-    return undefined; // Keep natural aspect ratio
+  const effectiveId =
+    paperSize === 'auto'
+      ? lockStandardRatio && detected.sizeId !== 'auto' && detected.confidence >= 76
+        ? detected.sizeId
+        : 'auto'
+      : paperSize;
+
+  if (effectiveId === 'auto' || effectiveId === 'RECEIPT') {
+    // Return 3D perspective-corrected natural ratio to prevent squashed/wide warps
+    if (detected.measuredRatio >= 1.0) {
+      return detected.orientation === 'portrait'
+        ? 1 / detected.measuredRatio
+        : detected.measuredRatio;
+    }
+    return undefined;
   }
-  const spec = PAPER_SPECS[paperSize];
+
+  const spec = PAPER_SPECS[effectiveId];
   if (!spec) return undefined;
   return detected.orientation === 'portrait'
     ? 1 / spec.standardRatio

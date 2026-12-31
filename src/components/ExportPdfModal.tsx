@@ -45,7 +45,7 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
   const [layoutMode, setLayoutMode] = useState<PdfLayoutMode>(
     hasMultipleIdCards ? 'id_card_2in1_a4' : 'per_page'
   );
-  const [marginMm, setMarginMm] = useState<0 | 8 | 15>(8);
+  const [marginMm, setMarginMm] = useState<0 | 8 | 15>(0);
   const [quality, setQuality] = useState<'compact' | 'standard' | 'print'>('standard');
   const [busy, setBusy] = useState(false);
 

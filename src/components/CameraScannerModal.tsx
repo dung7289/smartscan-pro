@@ -14,10 +14,16 @@ import { ensureCameraPermission } from '../lib/nativeBridge';
 import { detectDocumentCorners } from '../lib/scannerEngine';
 import type { QuadCorners } from '../types/scanner';
 
+export interface CapturedScanItem {
+  dataUrl: string;
+  corners?: QuadCorners;
+  confidence?: number;
+}
+
 interface CameraScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onFinishBatch: (capturedDataUrls: string[]) => void;
+  onFinishBatch: (items: CapturedScanItem[]) => void;
   onFallbackNativeCamera: () => void;
 }
 
@@ -33,7 +39,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [autoSnap, setAutoSnap] = useState(true);
-  const [captured, setCaptured] = useState<string[]>([]);
+  const [captured, setCaptured] = useState<CapturedScanItem[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [detectedLabel, setDetectedLabel] = useState<string>('Đang tìm khung giấy...');
   const [hasQuad, setHasQuad] = useState(false);
@@ -41,6 +47,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [steadyProgress, setSteadyProgress] = useState(0);
 
   const lastQuadRef = useRef<QuadCorners | null>(null);
+  const smoothedQuadRef = useRef<QuadCorners | null>(null);
+  const lastConfidenceRef = useRef<number>(0);
   const steadyStartRef = useRef<number>(0);
   const autoSnapLockRef = useRef<boolean>(false);
 
@@ -110,17 +118,45 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) return;
 
+    // Crop captured frame to match the visible object-cover viewport (WYSIWYG 100%)
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const cw = Math.max(1, video.clientWidth || vw);
+    const ch = Math.max(1, video.clientHeight || vh);
+    const scale = Math.max(cw / vw, ch / vh);
+    const cropW = Math.min(vw, cw / scale);
+    const cropH = Math.min(vh, ch / scale);
+    const sx = (vw - cropW) * 0.5;
+    const sy = (vh - cropH) * 0.5;
+
     const c = document.createElement('canvas');
-    c.width = video.videoWidth;
-    c.height = video.videoHeight;
+    c.width = Math.round(cropW);
+    c.height = Math.round(cropH);
     const ctx = c.getContext('2d');
     if (!ctx) return;
-    ctx.drawImage(video, 0, 0, c.width, c.height);
+    ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, c.width, c.height);
     const dataUrl = c.toDataURL('image/jpeg', 0.93);
+
+    // Remap locked full-video corners into the cropped viewport coordinates
+    let mappedCorners: QuadCorners | undefined;
+    const activeQuad = smoothedQuadRef.current || lastQuadRef.current;
+    if (activeQuad && lastConfidenceRef.current > 0) {
+      mappedCorners = activeQuad.map((p) => ({
+        x: Math.max(0, Math.min(1, (p.x * vw - sx) / cropW)),
+        y: Math.max(0, Math.min(1, (p.y * vh - sy) / cropH)),
+      })) as QuadCorners;
+    }
 
     setFlashBlink(true);
     setTimeout(() => setFlashBlink(false), 180);
-    setCaptured((prev) => [...prev, dataUrl]);
+    setCaptured((prev) => [
+      ...prev,
+      {
+        dataUrl,
+        corners: mappedCorners,
+        confidence: lastConfidenceRef.current,
+      },
+    ]);
   };
 
   // Real-time document border detection loop
@@ -148,11 +184,24 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         steadyStartRef.current = 0;
         setSteadyProgress(0);
         lastQuadRef.current = null;
+        smoothedQuadRef.current = null;
+        lastConfidenceRef.current = 0;
         return;
       }
 
+      // Exponential moving average smoothing for rock-steady corner overlay
+      const alpha = 0.55;
+      const smooth: QuadCorners = smoothedQuadRef.current
+        ? (res.corners.map((p, i) => ({
+            x: smoothedQuadRef.current![i].x * (1 - alpha) + p.x * alpha,
+            y: smoothedQuadRef.current![i].y * (1 - alpha) + p.y * alpha,
+          })) as QuadCorners)
+        : res.corners;
+      smoothedQuadRef.current = smooth;
+      lastConfidenceRef.current = res.confidence;
+
       setHasQuad(true);
-      const paper = classifyPaperSize(res.corners, video.videoWidth, video.videoHeight);
+      const paper = classifyPaperSize(smooth, video.videoWidth, video.videoHeight);
       setDetectedLabel(`${paper.label} • ${res.confidence}%`);
 
       // Map normalized corners to object-cover display box
@@ -166,7 +215,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       const offX = (cw - drawW) * 0.5;
       const offY = (ch - drawH) * 0.5;
 
-      const pts = res.corners.map((p) => ({
+      const pts = smooth.map((p) => ({
         x: offX + p.x * drawW,
         y: offY + p.y * drawH,
       }));
@@ -183,6 +232,24 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
+
+      // Draw crisp paper size badge right above the top edge of the detected sheet
+      const midTopX = (pts[0].x + pts[1].x) * 0.5;
+      const midTopY = Math.max(24, Math.min(pts[0].y, pts[1].y) - 12);
+      const badgeText =
+        paper.sizeId !== 'auto'
+          ? `${paper.sizeId} (${paper.widthMm}×${paper.heightMm}mm)`
+          : `1:${paper.measuredRatio.toFixed(2)}`;
+      ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
+      const tw = ctx.measureText(badgeText).width + 16;
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.92)';
+      ctx.beginPath();
+      ctx.roundRect(midTopX - tw / 2, midTopY - 22, tw, 22, 8);
+      ctx.fill();
+      ctx.fillStyle = '#052E16';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeText, midTopX, midTopY - 11);
 
       for (const pt of pts) {
         ctx.fillStyle = '#FFFFFF';

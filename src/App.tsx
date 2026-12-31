@@ -137,21 +137,32 @@ export function App() {
     );
   }, [documents, searchQuery]);
 
-  // Convert raw image DataURLs into analyzed DraftPageInputs (auto corner & paper-size detection!)
+  // Convert raw image DataURLs (or live-camera captures with pre-locked corners) into DraftPageInputs
   const startPipelineFromDataUrls = async (
     dataUrls: string[],
-    target: { mode: 'new_doc' | 'append_doc'; docId?: string }
+    target: { mode: 'new_doc' | 'append_doc'; docId?: string },
+    preLocked?: { corners?: ScannedPage['corners']; confidence?: number }[]
   ) => {
     if (dataUrls.length === 0) return;
 
     const builtDrafts: DraftPageInput[] = [];
-    for (const url of dataUrls) {
+    for (let i = 0; i < dataUrls.length; i++) {
+      const url = dataUrls[i];
       const img = await loadImageElement(url);
       const iw = img.naturalWidth || img.width;
       const ih = img.naturalHeight || img.height;
-      const det = detectDocumentCorners(img);
+
+      const pre = preLocked?.[i];
+      const det =
+        pre?.corners && (pre.confidence || 0) >= 65
+          ? { detected: true, confidence: pre.confidence!, corners: pre.corners }
+          : detectDocumentCorners(img);
       const effectiveCorners = det.detected ? det.corners : FULL_CORNERS;
       const paper = classifyPaperSize(effectiveCorners, iw, ih, 0);
+      const autoSelectedSize =
+        det.detected && paper.sizeId !== 'auto' && paper.confidence >= 76
+          ? paper.sizeId
+          : 'auto';
 
       builtDrafts.push({
         id: uid('page'),
@@ -163,8 +174,8 @@ export function App() {
         rotation: 0,
         filter: 'magic_color',
         adjustments: { brightness: 0, contrast: 8, sharpness: 30 },
-        selectedPaperSize: 'auto',
-        lockStandardRatio: det.detected,
+        selectedPaperSize: autoSelectedSize,
+        lockStandardRatio: det.detected && autoSelectedSize !== 'RECEIPT',
         detectedPaper: paper,
       });
     }
@@ -676,12 +687,16 @@ export function App() {
       <CameraScannerModal
         isOpen={liveCamOpen}
         onClose={() => setLiveCamOpen(false)}
-        onFinishBatch={async (urls) => {
+        onFinishBatch={async (items) => {
           setLiveCamOpen(false);
           const target = activeDocId
             ? { mode: 'append_doc' as const, docId: activeDocId }
             : { mode: 'new_doc' as const };
-          await startPipelineFromDataUrls(urls, target);
+          await startPipelineFromDataUrls(
+            items.map((it) => it.dataUrl),
+            target,
+            items.map((it) => ({ corners: it.corners, confidence: it.confidence }))
+          );
         }}
         onFallbackNativeCamera={triggerCameraCapture}
       />

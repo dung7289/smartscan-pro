@@ -14,6 +14,7 @@ import { autoRedactImageDataUrl } from '../lib/nameRedactor';
 import {
   buildPaperInfoForSelection,
   getTargetAspectRatio,
+  PAPER_QUICK_LIST,
 } from '../lib/paperSizes';
 import {
   applyEnhancementFilter,
@@ -90,9 +91,11 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
         draft.selectedPaperSize === 'auto'
           ? draft.detectedPaper.sizeId
           : draft.selectedPaperSize;
-      const targetRatio = draft.lockStandardRatio
-        ? getTargetAspectRatio(resolvedSize, draft.detectedPaper)
-        : undefined;
+      const targetRatio = getTargetAspectRatio(
+        resolvedSize,
+        draft.detectedPaper,
+        draft.lockStandardRatio
+      );
 
       const warped = warpPerspective(img, draft.corners, {
         targetRatio,
@@ -196,9 +199,11 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
           d.selectedPaperSize === 'auto'
             ? d.detectedPaper.sizeId
             : d.selectedPaperSize;
-        const targetRatio = d.lockStandardRatio
-          ? getTargetAspectRatio(resolvedSize, d.detectedPaper)
-          : undefined;
+        const targetRatio = getTargetAspectRatio(
+          resolvedSize,
+          d.detectedPaper,
+          d.lockStandardRatio
+        );
 
         const warped = warpPerspective(img, d.corners, {
           targetRatio,
@@ -450,9 +455,42 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
         </div>
       )}
 
-      {/* Filter Thumbnail Strip */}
-      <div className="border-t border-slate-800 bg-slate-900 px-3 py-3 sm:px-5 safe-pb">
-        <div className="mx-auto flex max-w-4xl items-center justify-between gap-3">
+      {/* Quick Paper Size Conversion Bar + Filter Thumbnail Strip */}
+      <div className="border-t border-slate-800 bg-slate-900 px-3 py-2.5 sm:px-5 safe-pb">
+        <div className="mx-auto max-w-4xl space-y-2">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <span className="shrink-0 pr-1 text-[11px] font-semibold text-slate-400">
+              Khổ giấy:
+            </span>
+            {PAPER_QUICK_LIST.filter((s) => s.id !== 'auto').map((spec) => {
+              const effectiveId =
+                draft.selectedPaperSize === 'auto'
+                  ? draft.detectedPaper.sizeId
+                  : draft.selectedPaperSize;
+              const isSelected = effectiveId === spec.id;
+              return (
+                <button
+                  key={spec.id}
+                  type="button"
+                  onClick={() =>
+                    onUpdateDraft(activeIdx, {
+                      selectedPaperSize: spec.id,
+                      lockStandardRatio: spec.id !== 'RECEIPT',
+                    })
+                  }
+                  className={`inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition cursor-pointer ${
+                    isSelected
+                      ? 'border-emerald-400 bg-emerald-600/25 text-emerald-200'
+                      : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  <span>{spec.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center justify-between gap-3">
           <div className="flex flex-1 items-center gap-2.5 overflow-x-auto pb-1">
             {FILTER_OPTIONS.map((opt) => {
               const active = draft.filter === opt.id;
@@ -493,6 +531,7 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
               <span className="sm:hidden">Tất cả</span>
             </button>
           )}
+          </div>
         </div>
       </div>
     </div>

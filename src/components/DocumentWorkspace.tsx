@@ -18,13 +18,19 @@ import {
   loadImageElement,
   warpPerspective,
 } from '../lib/scannerEngine';
-import { getTargetAspectRatio } from '../lib/paperSizes';
+import {
+  buildPaperInfoForSelection,
+  classifyPaperSize,
+  getTargetAspectRatio,
+  PAPER_QUICK_LIST,
+} from '../lib/paperSizes';
 import type {
   IdMaskRule,
   MaskRule,
   MaskStyle,
   NameRedactionBox,
   PageRotation,
+  PaperSizeId,
   ScanDocument,
   ScannedPage,
 } from '../types/scanner';
@@ -94,9 +100,11 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       const img = await loadImageElement(page.originalDataUrl);
       const resolvedSize =
         page.paperSize === 'auto' ? page.paperInfo.sizeId : page.paperSize;
-      const targetRatio = page.lockStandardRatio
-        ? getTargetAspectRatio(resolvedSize, page.paperInfo)
-        : undefined;
+      const targetRatio = getTargetAspectRatio(
+        resolvedSize,
+        page.paperInfo,
+        page.lockStandardRatio
+      );
       const warped = warpPerspective(img, page.corners, {
         targetRatio,
         maxDimension: 1800,
@@ -107,9 +115,14 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         page.filter,
         page.adjustments
       );
+      const refreshedPaper = buildPaperInfoForSelection(
+        page.paperSize,
+        classifyPaperSize(page.corners, img.naturalWidth || img.width, img.naturalHeight || img.height, nextRot)
+      );
       const updatedPage: ScannedPage = {
         ...page,
         rotation: nextRot,
+        paperInfo: refreshedPaper,
         processedDataUrl: enhanced.toDataURL('image/jpeg', 0.92),
         unredactedDataUrl: undefined,
         redactions: undefined,
@@ -118,6 +131,48 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       };
       const pages = doc.pages.map((p, i) => (i === idx ? updatedPage : p));
       onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
+    } finally {
+      setRotatingId(null);
+    }
+  };
+
+  const handleChangePagePaperSize = async (idx: number, nextSize: PaperSizeId) => {
+    const page = doc.pages[idx];
+    setRotatingId(page.id);
+    try {
+      const img = await loadImageElement(page.originalDataUrl);
+      const iw = img.naturalWidth || img.width;
+      const ih = img.naturalHeight || img.height;
+      const detected = classifyPaperSize(page.corners, iw, ih, page.rotation);
+      const nextLock = nextSize !== 'RECEIPT';
+      const resolvedSize = nextSize === 'auto' ? detected.sizeId : nextSize;
+      const targetRatio = getTargetAspectRatio(resolvedSize, detected, nextLock);
+
+      const warped = warpPerspective(img, page.corners, {
+        targetRatio,
+        maxDimension: 1800,
+        rotation: page.rotation,
+      });
+      const enhanced = applyEnhancementFilter(
+        warped,
+        page.filter,
+        page.adjustments
+      );
+      const nextInfo = buildPaperInfoForSelection(nextSize, detected);
+      const updatedPage: ScannedPage = {
+        ...page,
+        paperSize: nextSize,
+        lockStandardRatio: nextLock,
+        paperInfo: nextInfo,
+        processedDataUrl: enhanced.toDataURL('image/jpeg', 0.92),
+        unredactedDataUrl: undefined,
+        redactions: undefined,
+        width: enhanced.width,
+        height: enhanced.height,
+      };
+      const pages = doc.pages.map((p, i) => (i === idx ? updatedPage : p));
+      onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
+      onNotify(`Đã chuyển trang ${idx + 1} sang khổ ${nextInfo.label}`);
     } finally {
       setRotatingId(null);
     }
@@ -314,10 +369,24 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             </div>
 
             <div className="flex flex-col gap-2 border-t border-slate-100 p-3">
-              <div className="flex items-center justify-between text-xs text-slate-500">
-                <span className="truncate font-medium text-slate-700">
-                  {page.paperInfo.label}
-                </span>
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                <select
+                  value={page.paperSize}
+                  disabled={rotatingId === page.id}
+                  onChange={(e) =>
+                    handleChangePagePaperSize(idx, e.target.value as PaperSizeId)
+                  }
+                  className="max-w-[70%] rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-semibold text-slate-800 outline-none focus:border-emerald-500 cursor-pointer"
+                  title="Chuyển đổi khổ giấy chuẩn"
+                >
+                  {PAPER_QUICK_LIST.map((spec) => (
+                    <option key={spec.id} value={spec.id}>
+                      {spec.id === 'auto'
+                        ? `Tự động (${page.paperInfo.sizeId === 'auto' ? 'Tự do' : page.paperInfo.sizeId})`
+                        : spec.label}
+                    </option>
+                  ))}
+                </select>
                 <span className="shrink-0 font-mono">
                   {page.width}×{page.height}
                 </span>
