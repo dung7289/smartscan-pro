@@ -1,4 +1,3 @@
-import { createWorker } from 'tesseract.js';
 import type {
   IdMaskRule,
   MaskRule,
@@ -7,6 +6,7 @@ import type {
   NormalizedBox,
   RedactionCategory,
 } from '../types/scanner';
+import { withOcrWorker } from './tesseractPool';
 
 const GEMINI_KEY_STORAGE = 'smartscan_gemini_api_key';
 
@@ -459,6 +459,13 @@ function charVisualWeight(ch: string): number {
   return 0.92;
 }
 
+/** Bề rộng chữ cái đầu: lấy sát để không lọt nét của chữ thứ hai. */
+function firstLetterFraction(chars: string[], totalWeight: number): number {
+  const first = chars[0].normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const narrow = /[BEFKLPSTYĐD]/.test(first) ? 0.94 : 1;
+  return (charVisualWeight(chars[0]) * narrow) / totalWeight;
+}
+
 function computeKeepFirstLetterBox(
   lastWord: SimpleOcrWord,
   imgW: number,
@@ -467,8 +474,8 @@ function computeKeepFirstLetterBox(
   const lastBox = unionWordBoxes([lastWord], imgW, imgH);
   const chars = Array.from(lastWord.text.trim());
   const totalWeight = chars.reduce((s, c) => s + charVisualWeight(c), 0) || 1;
-  const firstWeight = chars.length > 0 ? charVisualWeight(chars[0]) * 1.06 : 1;
-  const keepFrac = Math.min(0.55, Math.max(0.24, firstWeight / totalWeight));
+  const keepFrac =
+    chars.length > 0 ? Math.min(0.55, Math.max(0.1, firstLetterFraction(chars, totalWeight))) : 0.24;
   return {
     x: clamp01(lastBox.x + lastBox.w * keepFrac),
     y: clamp01(lastBox.y - 0.002),
@@ -931,6 +938,17 @@ export function extractSensitiveFromOcrLines(
   return results;
 }
 
+const OCR_MAX_DIM = 2200;
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Không đọc được ảnh.'));
+    img.src = src;
+  });
+}
+
 /**
  * Runs offline OCR using Tesseract.js (Vietnamese) and locates printed names, CCCD/CMND, and phones.
  */
@@ -943,22 +961,20 @@ export async function detectSensitiveOfflineOcr(
   idRule: IdMaskRule,
   onProgress?: (status: string, pct: number) => void
 ): Promise<NameRedactionBox[]> {
-  const worker = await createWorker('vie', 1, {
-    logger: (m) => {
-      if (!onProgress) return;
-      const pct = Math.round((m.progress || 0) * 100);
-      const map: Record<string, string> = {
-        'loading tesseract core': 'Đang nạp lõi OCR Offline...',
-        'initializing tesseract': 'Đang khởi tạo bộ đọc...',
-        'loading language traineddata': 'Đang tải từ điển Tiếng Việt...',
-        'recognizing text': 'Đang quét vị trí họ tên & số CCCD...',
-      };
-      onProgress(map[m.status] || m.status, pct);
-    },
-  });
+  // ~190 DPI là đủ để định vị chữ; ảnh 3200px chỉ làm OCR chậm hơn
+  const image = await loadImage(imageDataUrl);
+  const scale = Math.min(1, OCR_MAX_DIM / Math.max(imgW, imgH));
+  const ocrW = Math.round(imgW * scale);
+  const ocrH = Math.round(imgH * scale);
+  const canvas = document.createElement('canvas');
+  canvas.width = ocrW;
+  canvas.height = ocrH;
+  const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(image, 0, 0, ocrW, ocrH);
 
-  try {
-    const res = await worker.recognize(imageDataUrl, {}, { blocks: true, text: true });
+  return withOcrWorker('vie', onProgress, async (worker) => {
+    const res = await worker.recognize(canvas, {}, { blocks: true, text: true });
     const page = res.data;
     const collectedLines: SimpleOcrLine[] = [];
 
@@ -984,15 +1000,13 @@ export async function detectSensitiveOfflineOcr(
 
     return extractSensitiveFromOcrLines(
       collectedLines,
-      imgW,
-      imgH,
+      ocrW,
+      ocrH,
       targets,
       nameRule,
       idRule
     );
-  } finally {
-    await worker.terminate();
-  }
+  });
 }
 
 /**
@@ -1059,10 +1073,18 @@ export function renderRedactedCanvas(
 
   for (const item of redactions) {
     if (!item.enabled) continue;
-    const rx = Math.round(item.maskBox.x * w);
-    const ry = Math.round(item.maskBox.y * h);
-    const rw = Math.max(8, Math.round(item.maskBox.w * w));
-    const rh = Math.max(8, Math.round(item.maskBox.h * h));
+    const bw = item.maskBox.w * w;
+    const bh = item.maskBox.h * h;
+    // Nới theo bề dày dòng chữ để không lộ dấu hay đỉnh chữ số khi khung dò lệch 1–2 điểm ảnh
+    const pad = Math.max(2, Math.min(bw, bh) * 0.12);
+    const padX = bw < bh ? pad : 0;
+    const padY = bw < bh ? 0 : pad;
+    const rx = Math.round(item.maskBox.x * w - padX);
+    const ry = Math.round(item.maskBox.y * h - padY);
+    const rw = Math.max(8, Math.round(bw + padX * 2));
+    const rh = Math.max(8, Math.round(bh + padY * 2));
+    // Vùng che nằm ngoài khung cắt hiện tại
+    if (rx >= w || ry >= h || rx + rw <= 0 || ry + rh <= 0) continue;
 
     if (style === 'blur') {
       const blockSize = Math.max(6, Math.round(rh / 3.2));
@@ -1094,16 +1116,17 @@ export function renderRedactedCanvas(
     ctx.fillStyle = paperBg;
     ctx.fillRect(rx, ry, rw, rh);
 
-    if (style === 'dots_white') {
-      const dotCount = Math.max(4, Math.min(14, Math.round(rw / Math.max(8, rh * 0.42))));
+    // Trang xoay ngang: vùng che cao và hẹp, chỉ cần tẩy trắng
+    if (style === 'dots_white' && rw >= rh * 0.6) {
+      const dotCount = Math.max(4, Math.min(14, Math.round(rw / Math.max(8, (rh - padY * 2) * 0.42))));
       const dots = '.'.repeat(dotCount);
-      const fontSize = Math.max(12, Math.round(rh * 0.92));
+      const fontSize = Math.max(12, Math.round((rh - padY * 2) * 0.92));
       ctx.save();
       ctx.fillStyle = '#1E293B';
       ctx.font = `700 ${fontSize}px sans-serif`;
       ctx.textBaseline = 'alphabetic';
       ctx.textAlign = 'left';
-      const baselineY = ry + rh * 0.82;
+      const baselineY = ry + padY + (rh - padY * 2) * 0.82;
       ctx.fillText(dots, rx + 2, baselineY, Math.max(8, rw - 4));
       ctx.restore();
     }
@@ -1188,12 +1211,7 @@ export async function autoRedactImageDataUrl(
     };
   }
 
-  const baseImg = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = reject;
-    img.src = imageDataUrl;
-  });
+  const baseImg = await loadImage(imageDataUrl);
 
   const redactedCanvas = renderRedactedCanvas(baseImg, found, style);
   return {

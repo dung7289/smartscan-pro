@@ -1,10 +1,27 @@
-import { createWorker } from 'tesseract.js';
+import { loadImageElement } from './scannerEngine';
+import { withOcrWorker } from './tesseractPool';
 
 export type OcrLanguage = 'vie+eng' | 'vie' | 'eng';
 
 export interface OcrProgress {
   status: string;
   progress: number; // 0..100
+}
+
+/** Dưới mức này thường là trang nằm ngang / lộn ngược chứ không phải chữ mờ. */
+const LOW_CONFIDENCE = 60;
+
+function rotateImage(img: HTMLImageElement, deg: number): HTMLCanvasElement {
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+  const c = document.createElement('canvas');
+  c.width = deg % 180 ? h : w;
+  c.height = deg % 180 ? w : h;
+  const ctx = c.getContext('2d')!;
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate((deg * Math.PI) / 180);
+  ctx.drawImage(img, -w / 2, -h / 2);
+  return c;
 }
 
 /**
@@ -15,29 +32,28 @@ export async function recognizeTextFromImage(
   lang: OcrLanguage = 'vie+eng',
   onProgress?: (info: OcrProgress) => void
 ): Promise<string> {
-  const statusMap: Record<string, string> = {
-    'loading tesseract core': 'Đang nạp lõi nhận diện OCR...',
-    'initializing tesseract': 'Đang khởi tạo bộ đọc...',
-    'loading language traineddata': 'Đang tải bộ từ điển Tiếng Việt / Anh...',
-    'initializing api': 'Đang chuẩn bị phân tích trang...',
-    'recognizing text': 'Đang nhận diện ký tự trên trang...',
-  };
-
-  const worker = await createWorker(lang, 1, {
-    logger: (m) => {
-      if (onProgress) {
-        onProgress({
-          status: statusMap[m.status] || m.status,
-          progress: Math.round((m.progress || 0) * 100),
-        });
+  const read = (langs: OcrLanguage) =>
+    withOcrWorker(
+      langs,
+      (status, progress) => onProgress?.({ status, progress }),
+      async (worker) => {
+        let best = (await worker.recognize(imageDataUrl)).data;
+        if (best.confidence < LOW_CONFIDENCE) {
+          const img = await loadImageElement(imageDataUrl);
+          for (const deg of [270, 90, 180]) {
+            const turned = (await worker.recognize(rotateImage(img, deg))).data;
+            if (turned.confidence > best.confidence) best = turned;
+            if (best.confidence >= LOW_CONFIDENCE) break;
+          }
+        }
+        return best.text.trim();
       }
-    },
-  });
-
+    );
   try {
-    const result = await worker.recognize(imageDataUrl);
-    return result.data.text.trim();
-  } finally {
-    await worker.terminate();
+    return await read(lang);
+  } catch (err) {
+    // Không có mạng để tải từ điển tiếng Anh: bộ tiếng Việt đi kèm vẫn đọc được chữ Latin
+    if (lang !== 'vie+eng') throw err;
+    return read('vie');
   }
 }

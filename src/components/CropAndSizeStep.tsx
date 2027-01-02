@@ -88,14 +88,19 @@ export const CropAndSizeStep: React.FC<CropAndSizeStepProps> = ({
 
     const cw = Math.max(200, container.clientWidth);
     const ch = Math.max(200, container.clientHeight);
-    if (canvas.width !== cw || canvas.height !== ch) {
-      canvas.width = cw;
-      canvas.height = ch;
+    const dpr = Math.min(3, window.devicePixelRatio || 1);
+    const pw = Math.round(cw * dpr);
+    const ph = Math.round(ch * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
     }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    // Vẽ theo điểm ảnh CSS, độ phân giải thật của màn hình do phép co giãn lo
+    ctx.setTransform(pw / cw, 0, 0, ph / ch, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
     ctx.fillStyle = '#0F172A';
     ctx.fillRect(0, 0, cw, ch);
@@ -361,7 +366,7 @@ export const CropAndSizeStep: React.FC<CropAndSizeStepProps> = ({
 
   const handleAutoDetectAgain = () => {
     if (!imgRef.current) return;
-    const res = detectDocumentCorners(imgRef.current);
+    const res = detectDocumentCorners(imgRef.current, { refine: true });
     const detected = classifyPaperSize(
       res.corners,
       draft.imgWidth,
@@ -427,11 +432,11 @@ export const CropAndSizeStep: React.FC<CropAndSizeStepProps> = ({
             </button>
           )}
           <div>
-            <div className="text-sm font-bold text-white">
-              Căn 4 góc & Khổ giấy
-              {drafts.length > 1 ? ` (${activeIdx + 1}/${drafts.length})` : ''}
+            <div className="whitespace-nowrap text-sm font-bold text-white">
+              <span className={drafts.length > 1 ? 'hidden sm:inline' : ''}>Căn 4 góc & Khổ giấy</span>
+              {drafts.length > 1 ? ` ${activeIdx + 1}/${drafts.length}` : ''}
             </div>
-            <div className="text-[11px] text-emerald-400">
+            <div className="hidden text-[11px] text-emerald-400 sm:block">
               {draft.detectedConfidence > 0
                 ? `Tự nhận diện: ${draft.detectedPaper.label}`
                 : 'Kéo 4 góc xanh ôm sát mép tài liệu'}

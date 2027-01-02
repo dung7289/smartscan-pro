@@ -2,15 +2,19 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
+  Flashlight,
   RefreshCw,
   Smartphone,
   Sparkles,
   SwitchCamera,
+  Undo2,
   X,
   Zap,
 } from 'lucide-react';
 import { classifyPaperSize } from '../lib/paperSizes';
 import { ensureCameraPermission } from '../lib/nativeBridge';
+import { useBackHandler } from '../lib/backHandler';
+import { pageSignature, signatureSimilarity } from '../lib/pageSignature';
 import { detectDocumentCorners } from '../lib/scannerEngine';
 import type { QuadCorners } from '../types/scanner';
 
@@ -25,6 +29,50 @@ interface CameraScannerModalProps {
   onClose: () => void;
   onFinishBatch: (items: CapturedScanItem[]) => void;
   onFallbackNativeCamera: () => void;
+}
+
+const STEADY_MS = 900;
+const STEADY_DELTA = 0.02;
+/** Hai khung hình giống nhau dưới mức này mới coi là đã sang trang khác. */
+const SAME_PAGE_SIMILARITY = 0.92;
+
+/** Chụp ảnh tĩnh độ phân giải đầy đủ của cảm biến (nét hơn nhiều so với khung video). */
+async function takeStillPhoto(track: MediaStreamTrack, videoPixels: number): Promise<HTMLCanvasElement | null> {
+  const Ctor = (window as unknown as { ImageCapture?: new (t: MediaStreamTrack) => {
+    takePhoto(s?: object): Promise<Blob>;
+    getPhotoCapabilities(): Promise<{ imageWidth?: { max: number }; imageHeight?: { max: number } }>;
+  } }).ImageCapture;
+  if (!Ctor || track.readyState !== 'live') return null;
+  const shoot = async () => {
+    const cap = new Ctor(track);
+    const caps = await cap.getPhotoCapabilities();
+    const mw = caps.imageWidth?.max ?? 0;
+    const mh = caps.imageHeight?.max ?? 0;
+    if (mw * mh < videoPixels * 1.25) return null;
+    const blob = await cap.takePhoto({ imageWidth: mw, imageHeight: mh });
+    const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+    if (bmp.width * bmp.height < videoPixels * 1.25) {
+      bmp.close();
+      return null;
+    }
+    const k = Math.min(1, 4096 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * k);
+    c.height = Math.round(bmp.height * k);
+    const ctx = c.getContext('2d')!;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close();
+    return c;
+  };
+  try {
+    return await Promise.race([
+      shoot(),
+      new Promise<null>((r) => setTimeout(() => r(null), 3500)),
+    ]);
+  } catch {
+    return null;
+  }
 }
 
 export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
@@ -46,11 +94,20 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const [flashBlink, setFlashBlink] = useState(false);
   const [steadyProgress, setSteadyProgress] = useState(0);
 
+  const [retry, setRetry] = useState(0);
+  const [capturing, setCapturing] = useState(false);
+  const [waitingNewPage, setWaitingNewPage] = useState(false);
+  const [torch, setTorch] = useState<'none' | 'off' | 'on'>('none');
+
   const lastQuadRef = useRef<QuadCorners | null>(null);
   const smoothedQuadRef = useRef<QuadCorners | null>(null);
   const lastConfidenceRef = useRef<number>(0);
   const steadyStartRef = useRef<number>(0);
-  const autoSnapLockRef = useRef<boolean>(false);
+  const capturingRef = useRef(false);
+  const sessionRef = useRef(0);
+  /** Dấu vân của trang vừa chụp: chỉ tự chụp tiếp khi trang trong khung đã khác. */
+  const shotSignatureRef = useRef<Float32Array | null>(null);
+  const changedFramesRef = useRef(0);
 
   const stopStream = () => {
     if (streamRef.current) {
@@ -64,12 +121,18 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       stopStream();
       setCaptured([]);
       setSteadyProgress(0);
+      setCapturing(false);
+      setWaitingNewPage(false);
+      capturingRef.current = false;
+      shotSignatureRef.current = null;
+      sessionRef.current++;
       return;
     }
 
     let cancelled = false;
     const startCamera = async () => {
       setErrorMsg(null);
+      setTorch('none');
       stopStream();
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setErrorMsg(
@@ -86,8 +149,8 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: facingMode },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
+            width: { ideal: 3840 },
+            height: { ideal: 2160 },
           },
           audio: false,
         });
@@ -96,11 +159,22 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           return;
         }
         streamRef.current = stream;
+        const track = stream.getVideoTracks()[0];
+        const caps = track?.getCapabilities?.() as
+          | { torch?: boolean; focusMode?: string[] }
+          | undefined;
+        if (caps?.torch) setTorch('off');
+        if (caps?.focusMode?.includes('continuous')) {
+          track
+            .applyConstraints({ advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet] })
+            .catch(() => {});
+        }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
       } catch (err) {
+        if (cancelled) return;
         setErrorMsg(
           `Không truy cập được Camera (${err instanceof Error ? err.message : 'Bị từ chối quyền'}). Bạn có thể dùng Camera gốc hoặc tải ảnh từ máy.`
         );
@@ -112,58 +186,124 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       cancelled = true;
       stopStream();
     };
-  }, [isOpen, facingMode]);
+  }, [isOpen, facingMode, retry]);
 
-  const captureCurrentFrame = () => {
-    const video = videoRef.current;
-    if (!video || !video.videoWidth || !video.videoHeight) return;
-
-    // Crop captured frame to match the visible object-cover viewport (WYSIWYG 100%)
+  /** Khung video hiện tại. Có viền giấy thì giữ toàn khung, không thì cắt đúng phần đang nhìn thấy. */
+  const grabVideoFrame = (video: HTMLVideoElement, quad: QuadCorners | null) => {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
-    const cw = Math.max(1, video.clientWidth || vw);
-    const ch = Math.max(1, video.clientHeight || vh);
-    const scale = Math.max(cw / vw, ch / vh);
-    const cropW = Math.min(vw, cw / scale);
-    const cropH = Math.min(vh, ch / scale);
-    const sx = (vw - cropW) * 0.5;
-    const sy = (vh - cropH) * 0.5;
-
+    let cropW = vw;
+    let cropH = vh;
+    if (!quad) {
+      const cw = Math.max(1, video.clientWidth || vw);
+      const ch = Math.max(1, video.clientHeight || vh);
+      const scale = Math.max(cw / vw, ch / vh);
+      cropW = Math.min(vw, cw / scale);
+      cropH = Math.min(vh, ch / scale);
+    }
     const c = document.createElement('canvas');
     c.width = Math.round(cropW);
     c.height = Math.round(cropH);
-    const ctx = c.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, c.width, c.height);
-    const dataUrl = c.toDataURL('image/jpeg', 0.93);
+    c.getContext('2d')!.drawImage(
+      video,
+      (vw - cropW) / 2,
+      (vh - cropH) / 2,
+      cropW,
+      cropH,
+      0,
+      0,
+      c.width,
+      c.height
+    );
+    return c;
+  };
 
-    // Remap locked full-video corners into the cropped viewport coordinates
-    let mappedCorners: QuadCorners | undefined;
-    const activeQuad = smoothedQuadRef.current || lastQuadRef.current;
-    if (activeQuad && lastConfidenceRef.current > 0) {
-      mappedCorners = activeQuad.map((p) => ({
-        x: Math.max(0, Math.min(1, (p.x * vw - sx) / cropW)),
-        y: Math.max(0, Math.min(1, (p.y * vh - sy) / cropH)),
-      })) as QuadCorners;
-    }
+  const captureCurrentFrame = async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight || capturingRef.current) return;
+    capturingRef.current = true;
+    setCapturing(true);
+    const session = sessionRef.current;
+    const quad = smoothedQuadRef.current;
+    const quadConfidence = lastConfidenceRef.current;
+    shotSignatureRef.current = quad ? pageSignature(video, quad) : null;
+    changedFramesRef.current = 0;
 
     setFlashBlink(true);
     setTimeout(() => setFlashBlink(false), 180);
-    setCaptured((prev) => [
-      ...prev,
-      {
-        dataUrl,
-        corners: mappedCorners,
-        confidence: lastConfidenceRef.current,
-      },
-    ]);
+    navigator.vibrate?.(40);
+
+    try {
+      // Lấy khung video ngay lúc bấm làm phương án dự phòng cho ảnh tĩnh
+      const frame = grabVideoFrame(video, quad);
+      const track = streamRef.current?.getVideoTracks()[0];
+      const still = track
+        ? await takeStillPhoto(track, video.videoWidth * video.videoHeight)
+        : null;
+      let image = frame;
+      let det = still ? detectDocumentCorners(still, { refine: true }) : null;
+      // Ảnh tĩnh không thấy viền trong khi video có: tin khung video
+      if (still && (det!.detected || !quad)) {
+        image = still;
+      } else {
+        det = detectDocumentCorners(frame, { refine: true });
+        if (!det.detected && quad) {
+          det = { detected: true, corners: quad, confidence: quadConfidence };
+        }
+      }
+      const item: CapturedScanItem = {
+        dataUrl: image.toDataURL('image/jpeg', 0.93),
+        corners: det!.detected ? det!.corners : undefined,
+        confidence: det!.confidence,
+      };
+      if (session === sessionRef.current) setCaptured((prev) => [...prev, item]);
+    } finally {
+      if (session === sessionRef.current) {
+        capturingRef.current = false;
+        setCapturing(false);
+      }
+    }
+  };
+
+  const confirmDiscard = () =>
+    captured.length === 0 ||
+    window.confirm(`Bỏ ${captured.length} trang vừa chụp?`);
+
+  const handleClose = () => {
+    if (confirmDiscard()) onClose();
+  };
+  useBackHandler(isOpen, handleClose);
+
+  const handleNativeCamera = () => {
+    if (!confirmDiscard()) return;
+    onClose();
+    onFallbackNativeCamera();
+  };
+
+  const toggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    const on = torch !== 'on';
+    try {
+      await track?.applyConstraints({ advanced: [{ torch: on } as MediaTrackConstraintSet] });
+      setTorch(on ? 'on' : 'off');
+    } catch {
+      setTorch('none');
+    }
   };
 
   // Real-time document border detection loop
   useEffect(() => {
     if (!isOpen || errorMsg) return;
 
-    const timer = window.setInterval(() => {
+    let timer = 0;
+    const loop = () => {
+      const t0 = performance.now();
+      if (!document.hidden && !capturingRef.current) tick();
+      // Máy yếu thì giãn nhịp dò để camera không bị giật
+      timer = window.setTimeout(loop, Math.max(110, (performance.now() - t0) * 1.5));
+    };
+
+    const tick = () => {
       const video = videoRef.current;
       const overlay = overlayRef.current;
       if (!video || !overlay || video.readyState < 2 || !video.videoWidth) return;
@@ -262,43 +402,55 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       }
       ctx.restore();
 
-      // Auto-snap steadiness check
-      if (autoSnap && !autoSnapLockRef.current && res.confidence >= 72) {
-        if (lastQuadRef.current) {
-          let maxDelta = 0;
-          for (let i = 0; i < 4; i++) {
-            const d = Math.hypot(
-              res.corners[i].x - lastQuadRef.current[i].x,
-              res.corners[i].y - lastQuadRef.current[i].y
-            );
-            if (d > maxDelta) maxDelta = d;
-          }
-          if (maxDelta < 0.035) {
-            if (!steadyStartRef.current) steadyStartRef.current = Date.now();
-            const elapsed = Date.now() - steadyStartRef.current;
-            const prog = Math.min(100, Math.round((elapsed / 1100) * 100));
-            setSteadyProgress(prog);
-            if (elapsed >= 1100) {
-              autoSnapLockRef.current = true;
-              steadyStartRef.current = 0;
-              setSteadyProgress(0);
-              captureCurrentFrame();
-              setTimeout(() => {
-                autoSnapLockRef.current = false;
-              }, 1600);
-            }
-          } else {
-            steadyStartRef.current = Date.now();
-            setSteadyProgress(0);
-          }
-        }
-        lastQuadRef.current = res.corners;
-      } else {
+      // Tự chụp: giữ yên đủ lâu VÀ không phải trang vừa chụp
+      if (!autoSnap || res.confidence < 72) {
+        steadyStartRef.current = 0;
         setSteadyProgress(0);
+        setWaitingNewPage(false);
+        lastQuadRef.current = res.corners;
+        return;
       }
-    }, 180);
 
-    return () => window.clearInterval(timer);
+      if (shotSignatureRef.current) {
+        const sig = pageSignature(video, smooth);
+        const same =
+          !sig || signatureSimilarity(sig, shotSignatureRef.current) >= SAME_PAGE_SIMILARITY;
+        changedFramesRef.current = same ? 0 : changedFramesRef.current + 1;
+        if (changedFramesRef.current < 3) {
+          setWaitingNewPage(true);
+          setSteadyProgress(0);
+          steadyStartRef.current = 0;
+          lastQuadRef.current = res.corners;
+          return;
+        }
+      }
+      setWaitingNewPage(false);
+
+      const prevQuad = lastQuadRef.current;
+      const moved = prevQuad
+        ? Math.max(
+            ...res.corners.map((c, i) => Math.hypot(c.x - prevQuad[i].x, c.y - prevQuad[i].y))
+          )
+        : 1;
+      lastQuadRef.current = res.corners;
+      if (moved > STEADY_DELTA) {
+        steadyStartRef.current = Date.now();
+        setSteadyProgress(0);
+        return;
+      }
+      if (!steadyStartRef.current) steadyStartRef.current = Date.now();
+      const elapsed = Date.now() - steadyStartRef.current;
+      setSteadyProgress(Math.min(100, Math.round((elapsed / STEADY_MS) * 100)));
+      if (elapsed >= STEADY_MS) {
+        steadyStartRef.current = 0;
+        setSteadyProgress(0);
+        void captureCurrentFrame();
+      }
+    };
+
+    loop();
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, errorMsg, autoSnap]);
 
   if (!isOpen) return null;
@@ -309,7 +461,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       <div className="flex items-center justify-between gap-2 bg-slate-900/90 px-4 py-3 safe-pt">
         <button
           type="button"
-          onClick={onClose}
+          onClick={handleClose}
           className="flex min-h-11 min-w-11 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20 cursor-pointer"
           aria-label="Đóng camera"
         >
@@ -322,7 +474,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               hasQuad ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
             }`}
           />
-          <span className="max-w-[200px] truncate sm:max-w-xs">{detectedLabel}</span>
+          <span className="max-w-[110px] truncate sm:max-w-xs">{detectedLabel}</span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -336,8 +488,20 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             }`}
           >
             <Zap className="h-4 w-4" />
-            <span className="hidden sm:inline">Tự chụp</span>
+            <span className="whitespace-nowrap">{autoSnap ? 'Tự chụp' : 'Chụp tay'}</span>
           </button>
+          {torch !== 'none' && (
+            <button
+              type="button"
+              onClick={toggleTorch}
+              className={`flex min-h-11 min-w-11 items-center justify-center rounded-xl cursor-pointer ${
+                torch === 'on' ? 'bg-amber-400 text-slate-900' : 'bg-white/10 text-white hover:bg-white/20'
+              }`}
+              title="Bật / tắt đèn flash"
+            >
+              <Flashlight className="h-5 w-5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() =>
@@ -364,10 +528,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
               <div className="mt-5 flex flex-col gap-2.5">
                 <button
                   type="button"
-                  onClick={() => {
-                    onClose();
-                    onFallbackNativeCamera();
-                  }}
+                  onClick={handleNativeCamera}
                   className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer"
                 >
                   <Camera className="h-5 w-5" />
@@ -375,7 +536,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFacingMode((m) => m)}
+                  onClick={() => setRetry((n) => n + 1)}
                   className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-700 cursor-pointer"
                 >
                   <RefreshCw className="h-4 w-4" />
@@ -401,6 +562,31 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 Giữ yên để tự chụp... {steadyProgress}%
               </div>
             )}
+            {(capturing || waitingNewPage) && (
+              <div className="pointer-events-none absolute bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900/85 px-4 py-1.5 text-xs font-bold text-white shadow-lg">
+                {capturing ? 'Đang chụp nét cao, giữ yên...' : 'Đã chụp xong. Lật sang trang tiếp theo'}
+              </div>
+            )}
+            {captured.length > 0 && (
+              <div className="absolute bottom-16 right-3 flex flex-col items-center gap-1.5">
+                <img
+                  src={captured[captured.length - 1].dataUrl}
+                  alt="Trang vừa chụp"
+                  className="h-20 w-16 rounded-lg border-2 border-white object-cover shadow-lg"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCaptured((prev) => prev.slice(0, -1));
+                    shotSignatureRef.current = null;
+                  }}
+                  className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-slate-900/85 px-2 text-[11px] font-semibold text-white cursor-pointer"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                  <span>Chụp lại</span>
+                </button>
+              </div>
+            )}
             {flashBlink && (
               <div className="pointer-events-none absolute inset-0 bg-white/80 transition-opacity" />
             )}
@@ -412,10 +598,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       <div className="flex items-center justify-between gap-4 bg-slate-900/95 px-5 py-4 safe-pb">
         <button
           type="button"
-          onClick={() => {
-            onClose();
-            onFallbackNativeCamera();
-          }}
+          onClick={handleNativeCamera}
           className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-white/10 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/20 cursor-pointer"
         >
           <Sparkles className="h-4 w-4 text-blue-400" />
@@ -425,7 +608,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
         <button
           type="button"
           onClick={captureCurrentFrame}
-          disabled={Boolean(errorMsg)}
+          disabled={Boolean(errorMsg) || capturing}
           className="flex h-16 w-16 items-center justify-center rounded-full border-4 border-white bg-blue-600 shadow-lg transition hover:bg-blue-500 active:scale-95 disabled:opacity-40 cursor-pointer"
           aria-label="Chụp trang"
         >
@@ -434,7 +617,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
         <button
           type="button"
-          disabled={captured.length === 0}
+          disabled={captured.length === 0 || capturing}
           onClick={() => onFinishBatch([...captured])}
           className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 sm:text-sm cursor-pointer"
         >

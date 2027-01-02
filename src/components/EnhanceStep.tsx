@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -10,25 +10,21 @@ import {
   Loader2,
   SlidersHorizontal,
 } from 'lucide-react';
+import { useBackHandler } from '../lib/backHandler';
 import { autoRedactImageDataUrl } from '../lib/nameRedactor';
+import { finishPage, type PageSettings, type RenderedPage, warpPage } from '../lib/pageRenderer';
 import {
   buildPaperInfoForSelection,
-  getTargetAspectRatio,
   PAPER_QUICK_LIST,
 } from '../lib/paperSizes';
 import {
   applyEnhancementFilter,
   loadImageElement,
-  warpPerspective,
 } from '../lib/scannerEngine';
 import type {
   DraftPageInput,
   FilterAdjustments,
   FilterMode,
-  IdMaskRule,
-  MaskRule,
-  MaskStyle,
-  NameRedactionBox,
 } from '../types/scanner';
 
 interface EnhanceStepProps {
@@ -37,24 +33,28 @@ interface EnhanceStepProps {
   onChangeActiveIdx: (idx: number) => void;
   onUpdateDraft: (idx: number, patch: Partial<DraftPageInput>) => void;
   onBackToCrop: () => void;
-  onConfirmSave: (
-    renderedPages: {
-      processedDataUrl: string;
-      unredactedDataUrl?: string;
-      redactions?: NameRedactionBox[];
-      redactionStyle?: MaskStyle;
-      redactionRule?: MaskRule;
-      idMaskRule?: IdMaskRule;
-      width: number;
-      height: number;
-    }[]
-  ) => void;
+  onConfirmSave: (renderedPages: RenderedPage[]) => void;
 }
+
+const AUTO_REDACT_KEY = 'smartscan_auto_redact';
+
+const settingsOf = (d: DraftPageInput): PageSettings => ({
+  corners: d.corners,
+  rotation: d.rotation,
+  paperSize: d.selectedPaperSize,
+  paper: d.detectedPaper,
+  lockStandardRatio: d.lockStandardRatio,
+  filter: d.filter,
+  adjustments: d.adjustments,
+});
+
+/** Nhường một nhịp để giao diện kịp vẽ trạng thái trước khi xử lý ảnh nặng. */
+const nextPaint = () => new Promise<void>((r) => setTimeout(r, 30));
 
 const FILTER_OPTIONS: { id: FilterMode; label: string }[] = [
   { id: 'magic_color', label: 'Magic Color' },
   { id: 'bw_sharp', label: 'Đen trắng nét' },
-  { id: 'lighten', label: 'Làm sáng' },
+  { id: 'lighten', label: 'Xóa bóng' },
   { id: 'grayscale', label: 'Xám văn bản' },
   { id: 'original', label: 'Ảnh gốc' },
 ];
@@ -68,76 +68,36 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
   onConfirmSave,
 }) => {
   const draft = drafts[activeIdx];
-  const warpedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [warped, setWarped] = useState<{ key: string; canvas: HTMLCanvasElement } | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string>('');
   const [warpedOriginalUrl, setWarpedOriginalUrl] = useState<string>('');
   const [thumbs, setThumbs] = useState<Partial<Record<FilterMode, string>>>({});
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [showSliders, setShowSliders] = useState(false);
-  const [autoRedact, setAutoRedact] = useState(true);
+  const [autoRedact, setAutoRedact] = useState(
+    () => localStorage.getItem(AUTO_REDACT_KEY) !== 'off'
+  );
   const [saving, setSaving] = useState(false);
+  const [previewError, setPreviewError] = useState(false);
   const [savingStatus, setSavingStatus] = useState('');
+  useBackHandler(true, () => {
+    if (!saving) onBackToCrop();
+  });
 
-  // Warp current draft when corners, rotation or paper ratio changes
+  // Nắn phẳng lại khi đổi trang, khung cắt, góc xoay hoặc khổ giấy
   useEffect(() => {
     if (!draft) return;
     let alive = true;
-
-    const runWarp = async () => {
-      const img = await loadImageElement(draft.originalDataUrl);
-      if (!alive) return;
-
-      const resolvedSize =
-        draft.selectedPaperSize === 'auto'
-          ? draft.detectedPaper.sizeId
-          : draft.selectedPaperSize;
-      const targetRatio = getTargetAspectRatio(
-        resolvedSize,
-        draft.detectedPaper,
-        draft.lockStandardRatio
-      );
-
-      const warped = warpPerspective(img, draft.corners, {
-        targetRatio,
-        maxDimension: 1400,
-        rotation: draft.rotation,
-      });
-      warpedCanvasRef.current = warped;
-      setWarpedOriginalUrl(warped.toDataURL('image/jpeg', 0.88));
-
-      // Compute small thumbnails for the 5 filters
-      const thumbCanvas = document.createElement('canvas');
-      const tScale = Math.min(1, 140 / Math.max(warped.width, warped.height));
-      thumbCanvas.width = Math.max(24, Math.round(warped.width * tScale));
-      thumbCanvas.height = Math.max(24, Math.round(warped.height * tScale));
-      thumbCanvas
-        .getContext('2d')!
-        .drawImage(warped, 0, 0, thumbCanvas.width, thumbCanvas.height);
-
-      const newThumbs: Partial<Record<FilterMode, string>> = {};
-      for (const opt of FILTER_OPTIONS) {
-        const filteredThumb = applyEnhancementFilter(
-          thumbCanvas,
-          opt.id,
-          draft.adjustments
-        );
-        newThumbs[opt.id] = filteredThumb.toDataURL('image/jpeg', 0.75);
-      }
-      if (alive) {
-        setThumbs(newThumbs);
-      }
-
-      const filtered = applyEnhancementFilter(
-        warped,
-        draft.filter,
-        draft.adjustments
-      );
-      if (alive) {
-        setPreviewUrl(filtered.toDataURL('image/jpeg', 0.91));
-      }
-    };
-
-    runWarp();
+    setCompareOriginal(false);
+    setPreviewError(false);
+    loadImageElement(draft.originalDataUrl)
+      .then((img) => {
+        if (!alive) return;
+        const canvas = warpPage(img, settingsOf(draft), 1400);
+        setWarpedOriginalUrl(canvas.toDataURL('image/jpeg', 0.88));
+        setWarped({ key: draft.id, canvas });
+      })
+      .catch(() => alive && setPreviewError(true));
     return () => {
       alive = false;
     };
@@ -150,16 +110,35 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
     draft?.lockStandardRatio,
   ]);
 
-  // Re-apply filter immediately when filter mode or sliders change
+  // Xem trước bộ lọc; gộp các lần kéo thanh trượt liên tiếp
   useEffect(() => {
-    if (!draft || !warpedCanvasRef.current) return;
-    const filtered = applyEnhancementFilter(
-      warpedCanvasRef.current,
-      draft.filter,
-      draft.adjustments
-    );
-    setPreviewUrl(filtered.toDataURL('image/jpeg', 0.91));
-  }, [draft?.filter, draft?.adjustments, draft]);
+    if (!draft || warped?.key !== draft.id) return;
+    const timer = window.setTimeout(() => {
+      const filtered = applyEnhancementFilter(warped.canvas, draft.filter, draft.adjustments);
+      setPreviewUrl(filtered.toDataURL('image/jpeg', 0.91));
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [warped, draft?.id, draft?.filter, draft?.adjustments]);
+
+  // Ảnh nhỏ cho 5 bộ lọc
+  useEffect(() => {
+    if (!warped) return;
+    const { canvas } = warped;
+    const small = document.createElement('canvas');
+    const k = Math.min(1, 280 / Math.max(canvas.width, canvas.height));
+    small.width = Math.max(24, Math.round(canvas.width * k));
+    small.height = Math.max(24, Math.round(canvas.height * k));
+    small.getContext('2d')!.drawImage(canvas, 0, 0, small.width, small.height);
+    const next: Partial<Record<FilterMode, string>> = {};
+    for (const opt of FILTER_OPTIONS) {
+      next[opt.id] = applyEnhancementFilter(small, opt.id, {
+        brightness: 0,
+        contrast: 8,
+        sharpness: 30,
+      }).toDataURL('image/jpeg', 0.75);
+    }
+    setThumbs(next);
+  }, [warped]);
 
   if (!draft) return null;
 
@@ -177,86 +156,67 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
     }
   };
 
+  const toggleAutoRedact = () => {
+    const next = !autoRedact;
+    setAutoRedact(next);
+    localStorage.setItem(AUTO_REDACT_KEY, next ? 'on' : 'off');
+  };
+
   const handleFinishAll = async () => {
     setSaving(true);
-    setSavingStatus('Đang nắn phẳng & làm nét ảnh...');
     try {
-      const results: {
-        processedDataUrl: string;
-        unredactedDataUrl?: string;
-        redactions?: NameRedactionBox[];
-        redactionStyle?: MaskStyle;
-        redactionRule?: MaskRule;
-        idMaskRule?: IdMaskRule;
-        width: number;
-        height: number;
-      }[] = [];
+      const results: RenderedPage[] = [];
+      const unchecked: number[] = [];
+      let reason = '';
 
       for (let i = 0; i < drafts.length; i++) {
         const d = drafts[i];
-        const img = await loadImageElement(d.originalDataUrl);
-        const resolvedSize =
-          d.selectedPaperSize === 'auto'
-            ? d.detectedPaper.sizeId
-            : d.selectedPaperSize;
-        const targetRatio = getTargetAspectRatio(
-          resolvedSize,
-          d.detectedPaper,
-          d.lockStandardRatio
-        );
+        const label = `Trang ${i + 1}/${drafts.length}`;
+        setSavingStatus(`${label}: đang nắn phẳng & làm nét...`);
+        await nextPaint();
 
-        const warped = warpPerspective(img, d.corners, {
-          targetRatio,
-          maxDimension: 1800,
-          rotation: d.rotation,
-        });
+        const img = await loadImageElement(d.originalDataUrl);
         const enhanced = applyEnhancementFilter(
-          warped,
+          warpPage(img, settingsOf(d)),
           d.filter,
           d.adjustments
         );
-        const enhancedUrl = enhanced.toDataURL('image/jpeg', 0.92);
+        const page = finishPage(enhanced, d.prior, d);
 
-        if (autoRedact) {
-          setSavingStatus(
-            `Đang tự động phát hiện & che Họ tên, CCCD (trang ${i + 1}/${drafts.length})...`
-          );
+        // Trang đã có vùng che thì giữ nguyên lựa chọn của người dùng
+        if (autoRedact && !page.redactions) {
+          setSavingStatus(`${label}: đang tìm Họ tên, CCCD để che...`);
           try {
             const red = await autoRedactImageDataUrl(
-              enhancedUrl,
-              enhanced.width,
-              enhanced.height,
-              {
-                targets: { name: true, cccd: true, phone: true },
-                nameRule: 'keep_first_letter',
-                idRule: 'hide_all',
-                style: 'dots_white',
-                onProgress: (st) => setSavingStatus(`Trang ${i + 1}/${drafts.length}: ${st}`),
-              }
+              page.processedDataUrl,
+              page.width,
+              page.height,
+              { onProgress: (st) => setSavingStatus(`${label}: ${st}`) }
             );
-            results.push({
-              processedDataUrl: red.processedDataUrl,
-              unredactedDataUrl: red.redactions.length > 0 ? red.unredactedDataUrl : undefined,
-              redactions: red.redactions.length > 0 ? red.redactions : undefined,
-              redactionStyle: red.redactionStyle,
-              redactionRule: red.redactionRule,
-              idMaskRule: red.idMaskRule,
-              width: enhanced.width,
-              height: enhanced.height,
-            });
-            continue;
-          } catch {
-            // Fall back cleanly to unredacted enhanced image if OCR fails offline
+            if (red.redactions.length > 0) Object.assign(page, red);
+          } catch (err) {
+            unchecked.push(i + 1);
+            reason = err instanceof Error ? err.message : String(err);
           }
         }
+        results.push(page);
+      }
 
-        results.push({
-          processedDataUrl: enhancedUrl,
-          width: enhanced.width,
-          height: enhanced.height,
-        });
+      // Không bao giờ lặng lẽ lưu trang chưa che khi người dùng đã bật tự che
+      if (
+        unchecked.length > 0 &&
+        !window.confirm(
+          `CHƯA CHE được Họ tên/CCCD ở trang ${unchecked.join(', ')}.\n${reason}\n\n` +
+            'Vẫn lưu với thông tin còn hiện rõ? (Bạn có thể che tay sau bằng nút "Che tên / CCCD".)'
+        )
+      ) {
+        return;
       }
       onConfirmSave(results);
+    } catch (err) {
+      window.alert(
+        `Không lưu được: ${err instanceof Error ? err.message : 'lỗi xử lý ảnh'}. Các trang vẫn còn ở đây, hãy thử lại.`
+      );
     } finally {
       setSaving(false);
       setSavingStatus('');
@@ -278,8 +238,9 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
       <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-3 py-2.5 sm:px-5 safe-pt">
         <button
           type="button"
+          disabled={saving}
           onClick={onBackToCrop}
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl px-3 text-sm font-semibold text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+          className="inline-flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-sm font-semibold text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
         >
           <ArrowLeft className="h-4 w-4" />
           <span>Cắt lại</span>
@@ -297,11 +258,11 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
             </button>
           )}
           <div>
-            <div className="text-sm font-bold text-white">
-              Làm nét tài liệu
-              {drafts.length > 1 ? ` (${activeIdx + 1}/${drafts.length})` : ''}
+            <div className="whitespace-nowrap text-sm font-bold text-white">
+              <span className={drafts.length > 1 ? 'hidden sm:inline' : ''}>Làm nét tài liệu</span>
+              {drafts.length > 1 ? ` ${activeIdx + 1}/${drafts.length}` : ''}
             </div>
-            <div className="text-[11px] text-emerald-400">
+            <div className="hidden text-[11px] text-emerald-400 sm:block">
               {activePaper.label}
             </div>
           </div>
@@ -321,13 +282,53 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
           type="button"
           disabled={saving}
           onClick={handleFinishAll}
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-emerald-600 px-4 text-sm font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
+          className="inline-flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-xl bg-emerald-600 px-4 text-sm font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
         >
           <CheckCircle2 className="h-4 w-4" />
           <span>{saving ? 'Đang lưu...' : 'Hoàn tất'}</span>
         </button>
       </div>
 
+      <div className="flex shrink-0 items-center gap-2 overflow-x-auto whitespace-nowrap bg-slate-950 px-3 pt-3 sm:justify-end sm:px-5">
+        <button
+          type="button"
+          onClick={toggleAutoRedact}
+          className={`inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold backdrop-blur-md transition cursor-pointer ${
+            autoRedact
+              ? 'border-amber-400 bg-amber-500/25 text-amber-200'
+              : 'border-slate-700 bg-slate-900/80 text-slate-300 hover:bg-slate-800'
+          }`}
+        >
+          <EyeOff className="h-4 w-4" />
+          <span>{autoRedact ? 'Tự che Tên & CCCD: Bật' : 'Tự che Tên & CCCD: Tắt'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setCompareOriginal((v) => !v)}
+          className={`inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold backdrop-blur-md transition cursor-pointer ${
+            compareOriginal
+              ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+              : 'border-slate-700 bg-slate-900/80 text-slate-200 hover:bg-slate-800'
+          }`}
+        >
+          <Eye className="h-4 w-4" />
+          <span>{compareOriginal ? 'Đang xem gốc' : 'So sánh gốc'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowSliders((v) => !v)}
+          className={`inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold backdrop-blur-md transition cursor-pointer ${
+            showSliders
+              ? 'border-blue-500 bg-blue-600 text-white'
+              : 'border-slate-700 bg-slate-900/80 text-slate-200 hover:bg-slate-800'
+          }`}
+        >
+          <SlidersHorizontal className="h-4 w-4" />
+          <span>Tinh chỉnh</span>
+        </button>
+      </div>
       {/* Document Preview */}
       <div className="relative flex flex-1 items-center justify-center overflow-hidden bg-slate-950 p-4 sm:p-6">
         {(compareOriginal ? warpedOriginalUrl : previewUrl) ? (
@@ -337,52 +338,10 @@ export const EnhanceStep: React.FC<EnhanceStepProps> = ({
             className="max-h-full max-w-full rounded-lg bg-white object-contain shadow-2xl"
           />
         ) : (
-          <div className="text-sm text-slate-400">Đang xử lý nắn phẳng...</div>
+          <div className="text-sm text-slate-400">
+            {previewError ? 'Không đọc được ảnh của trang này.' : 'Đang xử lý nắn phẳng...'}
+          </div>
         )}
-
-        <div className="absolute right-4 top-4 flex flex-wrap items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={() => setAutoRedact((v) => !v)}
-            className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold backdrop-blur-md transition cursor-pointer ${
-              autoRedact
-                ? 'border-amber-400 bg-amber-500/25 text-amber-200'
-                : 'border-slate-700 bg-slate-900/80 text-slate-300 hover:bg-slate-800'
-            }`}
-          >
-            <EyeOff className="h-4 w-4" />
-            <span>{autoRedact ? 'Tự che Tên & CCCD: BẬT' : 'Tự che Tên & CCCD: TẮT'}</span>
-          </button>
-
-          <button
-            type="button"
-            onPointerDown={() => setCompareOriginal(true)}
-            onPointerUp={() => setCompareOriginal(false)}
-            onPointerLeave={() => setCompareOriginal(false)}
-            onClick={() => setCompareOriginal((v) => !v)}
-            className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold backdrop-blur-md transition cursor-pointer ${
-              compareOriginal
-                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                : 'border-slate-700 bg-slate-900/80 text-slate-200 hover:bg-slate-800'
-            }`}
-          >
-            <Eye className="h-4 w-4" />
-            <span>{compareOriginal ? 'Đang xem gốc' : 'So sánh gốc'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowSliders((v) => !v)}
-            className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold backdrop-blur-md transition cursor-pointer ${
-              showSliders
-                ? 'border-blue-500 bg-blue-600 text-white'
-                : 'border-slate-700 bg-slate-900/80 text-slate-200 hover:bg-slate-800'
-            }`}
-          >
-            <SlidersHorizontal className="h-4 w-4" />
-            <span>Tinh chỉnh</span>
-          </button>
-        </div>
         {saving && savingStatus && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs">
             <div className="mx-4 flex max-w-sm items-center gap-3 rounded-2xl border border-amber-500/40 bg-slate-900 px-5 py-4 text-sm font-semibold text-white shadow-2xl">

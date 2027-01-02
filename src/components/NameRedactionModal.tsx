@@ -123,6 +123,8 @@ export const NameRedactionModal: React.FC<NameRedactionModalProps> = ({
   const [progress, setProgress] = useState(0);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
+  /** Bản thu nhỏ để kéo khung che mượt; ảnh đầy đủ chỉ dùng khi bấm Áp dụng. */
+  const previewBaseRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [drawRect, setDrawRect] = useState<{
@@ -146,6 +148,14 @@ export const NameRedactionModal: React.FC<NameRedactionModalProps> = ({
     loadImageElement(baseImageUrl).then((img) => {
       if (!alive) return;
       imgRef.current = img;
+      const k = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+      const base = document.createElement('canvas');
+      base.width = Math.round(img.naturalWidth * k);
+      base.height = Math.round(img.naturalHeight * k);
+      const bctx = base.getContext('2d')!;
+      bctx.imageSmoothingQuality = 'high';
+      bctx.drawImage(img, 0, 0, base.width, base.height);
+      previewBaseRef.current = base;
       paintPreview();
 
       // Auto-detect names, CCCD & phone immediately when opening a page with no redactions yet
@@ -173,14 +183,18 @@ export const NameRedactionModal: React.FC<NameRedactionModalProps> = ({
 
     const cw = Math.max(200, container.clientWidth);
     const ch = Math.max(220, container.clientHeight);
-    if (canvas.width !== cw || canvas.height !== ch) {
-      canvas.width = cw;
-      canvas.height = ch;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const pw = Math.round(cw * dpr);
+    const ph = Math.round(ch * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
     }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    ctx.setTransform(pw / cw, 0, 0, ph / ch, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
     ctx.fillStyle = '#0F172A';
     ctx.fillRect(0, 0, cw, ch);
@@ -198,7 +212,7 @@ export const NameRedactionModal: React.FC<NameRedactionModalProps> = ({
 
     setDrawRect({ dx, dy, dw, dh, cw, ch });
 
-    const rendered = renderRedactedCanvas(img, redactions, maskStyle);
+    const rendered = renderRedactedCanvas(previewBaseRef.current ?? img, redactions, maskStyle);
     ctx.drawImage(rendered, dx, dy, dw, dh);
 
     // Draw editable guide outlines over each redaction box
@@ -485,8 +499,7 @@ export const NameRedactionModal: React.FC<NameRedactionModalProps> = ({
         nameRule,
         idRule
       );
-      const manuals = redactions.filter((r) => r.source === 'manual');
-      setRedactions([...found, ...manuals]);
+      setRedactions((prev) => [...found, ...prev.filter((r) => r.source === 'manual')]);
       setProgress(100);
       setStatusText(
         found.length > 0
@@ -521,8 +534,7 @@ export const NameRedactionModal: React.FC<NameRedactionModalProps> = ({
           setProgress(pct);
         }
       );
-      const manuals = redactions.filter((r) => r.source === 'manual');
-      setRedactions([...found, ...manuals]);
+      setRedactions((prev) => [...found, ...prev.filter((r) => r.source === 'manual')]);
       setProgress(100);
       setStatusText(
         found.length > 0

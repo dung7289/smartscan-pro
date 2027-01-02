@@ -16,6 +16,8 @@ import { CropAndSizeStep } from './components/CropAndSizeStep';
 import { DocumentWorkspace } from './components/DocumentWorkspace';
 import { EnhanceStep } from './components/EnhanceStep';
 import { Header } from './components/Header';
+import { useBackHandler } from './lib/backHandler';
+import { normalizeImport, type RenderedPage } from './lib/pageRenderer';
 import {
   buildPaperInfoForSelection,
   classifyPaperSize,
@@ -37,7 +39,7 @@ import {
   type NetworkInfoResponse,
   subscribeToSyncEvents,
   syncDeleteDocument,
-  syncFetchDocuments,
+  syncNow,
   syncPushDocument,
 } from './lib/storageSync';
 import type {
@@ -81,6 +83,15 @@ export function App() {
   const [serverOnline, setServerOnline] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [syncKey, setSyncKey] = useState(0);
+
+  /** Luôn là danh sách mới nhất, để thao tác bất đồng bộ không ghi đè lên nhau. */
+  const docsRef = useRef<ScanDocument[]>([]);
+  const commitDocs = (fn: (prev: ScanDocument[]) => ScanDocument[]) => {
+    docsRef.current = fn(docsRef.current);
+    setDocuments(docsRef.current);
+  };
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -90,33 +101,83 @@ export function App() {
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
   };
 
-  const refreshDocuments = async () => {
-    const remote = await syncFetchDocuments();
-    if (remote) {
-      setServerOnline(true);
-      setDocuments(remote);
-    } else {
-      const local = await getAllLocalDocuments();
-      setDocuments(local);
+  const pushDocument = async (doc: ScanDocument): Promise<boolean> => {
+    try {
+      return await syncPushDocument(doc);
+    } catch {
+      showToast('Bộ nhớ thiết bị đã đầy, tài liệu CHƯA được lưu. Hãy xuất PDF rồi xóa bớt.');
+      return false;
+    }
+  };
+
+  const updateDocument = async (
+    docId: string,
+    fn: (doc: ScanDocument) => ScanDocument
+  ): Promise<boolean> => {
+    const current = docsRef.current.find((d) => d.id === docId);
+    if (!current) return false;
+    const next = { ...fn(current), updatedAt: Math.max(Date.now(), current.updatedAt + 1) };
+    commitDocs((prev) => prev.map((d) => (d.id === docId ? next : d)));
+    return pushDocument(next);
+  };
+
+  const mergeDocuments = (incoming: ScanDocument[]) => {
+    if (incoming.length === 0) return;
+    commitDocs((prev) => {
+      const byId = new Map(prev.map((d) => [d.id, d]));
+      for (const d of incoming) {
+        const mine = byId.get(d.id);
+        if (!mine || d.updatedAt > mine.updatedAt) byId.set(d.id, d);
+      }
+      return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    });
+  };
+
+  const refreshDocuments = async (announce = false) => {
+    const result = await syncNow();
+    setServerOnline(Boolean(result));
+    if (!result) return;
+    mergeDocuments(result.changed);
+    if (result.removed.length > 0) {
+      const gone = new Map(result.removed.map((r) => [r.id, r.at]));
+      commitDocs((prev) => prev.filter((d) => !(d.updatedAt <= (gone.get(d.id) ?? -1))));
+    }
+    if (announce && result.changed.length + result.removed.length > 0) {
+      showToast('Đã đồng bộ tài liệu mới qua Wi-Fi!');
     }
   };
 
   useEffect(() => {
-    getAllLocalDocuments().then(setDocuments).catch(() => {});
-    refreshDocuments();
+    navigator.storage?.persist?.().catch(() => {});
     fetchNetworkInfo().then((info) => {
-      if (info) {
-        setNetworkInfo(info);
-        setServerOnline(true);
-      }
+      if (info) setNetworkInfo(info);
     });
+  }, [syncKey]);
 
-    const unsub = subscribeToSyncEvents(() => {
-      refreshDocuments();
-      showToast('Đã đồng bộ tài liệu mới qua Wi-Fi!');
-    });
-    return unsub;
-  }, []);
+  useEffect(() => {
+    let stopped = false;
+    let unsub = () => {};
+    getAllLocalDocuments()
+      .then(mergeDocuments)
+      .catch(() => {})
+      .then(() => {
+        if (stopped) return;
+        refreshDocuments();
+        unsub = subscribeToSyncEvents(() => refreshDocuments(true));
+      });
+    const wake = () => {
+      if (!document.hidden) refreshDocuments(true);
+    };
+    window.addEventListener('online', wake);
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      stopped = true;
+      unsub();
+      window.removeEventListener('online', wake);
+      document.removeEventListener('visibilitychange', wake);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncKey]);
 
   const activeDoc = useMemo(
     () => documents.find((d) => d.id === activeDocId) || null,
@@ -146,17 +207,24 @@ export function App() {
     if (dataUrls.length === 0) return;
 
     const builtDrafts: DraftPageInput[] = [];
+    let failed = 0;
     for (let i = 0; i < dataUrls.length; i++) {
-      const url = dataUrls[i];
-      const img = await loadImageElement(url);
-      const iw = img.naturalWidth || img.width;
-      const ih = img.naturalHeight || img.height;
+      setBusy(`Đang dò viền giấy ${i + 1}/${dataUrls.length}...`);
+      await new Promise((r) => setTimeout(r, 20));
+      let source: Awaited<ReturnType<typeof normalizeImport>>;
+      try {
+        source = await normalizeImport(dataUrls[i]);
+      } catch {
+        failed++;
+        continue;
+      }
+      const { dataUrl: url, img, width: iw, height: ih } = source;
 
       const pre = preLocked?.[i];
       const det =
-        pre?.corners && (pre.confidence || 0) >= 65
+        pre?.corners && (pre.confidence || 0) > 0
           ? { detected: true, confidence: pre.confidence!, corners: pre.corners }
-          : detectDocumentCorners(img);
+          : detectDocumentCorners(img, { refine: true });
       const effectiveCorners = det.detected ? det.corners : FULL_CORNERS;
       const paper = classifyPaperSize(effectiveCorners, iw, ih, 0);
       const autoSelectedSize =
@@ -180,6 +248,11 @@ export function App() {
       });
     }
 
+    setBusy(null);
+    if (failed > 0) {
+      showToast(`Không đọc được ${failed} ảnh (tệp hỏng hoặc định dạng không hỗ trợ).`);
+    }
+    if (builtDrafts.length === 0) return;
     setEditingTarget(target);
     setDrafts(builtDrafts);
     setDraftIdx(0);
@@ -188,10 +261,14 @@ export function App() {
 
   const handleFilesSelected = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    const images = Array.from(files).filter(
+      (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|bmp|heic|heif)$/i.test(f.name)
+    );
     const urls: string[] = [];
-    for (const file of Array.from(files)) {
-      if (!file.type.startsWith('image/')) continue;
-      urls.push(await readFileAsDataUrl(file));
+    if (images.length > 0) setBusy('Đang mở ảnh...');
+    for (const file of images) {
+      // Tệp không đọc được vẫn đi tiếp để được đếm và báo lỗi chung
+      urls.push(await readFileAsDataUrl(file).catch(() => ''));
     }
     if (urls.length === 0) {
       showToast('Vui lòng chọn file ảnh (JPG, PNG, WebP).');
@@ -242,14 +319,21 @@ export function App() {
     );
   };
 
-  const handleEditExistingPage = (pageIndex: number) => {
+  const handleEditExistingPage = async (pageIndex: number) => {
     if (!activeDoc) return;
     const p = activeDoc.pages[pageIndex];
+    let original: HTMLImageElement;
+    try {
+      original = await loadImageElement(p.originalDataUrl);
+    } catch {
+      showToast('Không mở được ảnh gốc của trang này.');
+      return;
+    }
     const draft: DraftPageInput = {
       id: p.id,
       originalDataUrl: p.originalDataUrl,
-      imgWidth: p.width,
-      imgHeight: p.height,
+      imgWidth: original.naturalWidth,
+      imgHeight: original.naturalHeight,
       corners: p.corners,
       detectedConfidence: p.paperInfo.confidence,
       rotation: p.rotation,
@@ -257,7 +341,20 @@ export function App() {
       adjustments: p.adjustments,
       selectedPaperSize: p.paperSize,
       lockStandardRatio: p.lockStandardRatio,
-      detectedPaper: p.paperInfo,
+      detectedPaper: classifyPaperSize(
+        p.corners,
+        original.naturalWidth,
+        original.naturalHeight,
+        p.rotation
+      ),
+      prior: {
+        corners: p.corners,
+        rotation: p.rotation,
+        redactions: p.redactions,
+        redactionStyle: p.redactionStyle,
+        redactionRule: p.redactionRule,
+        idMaskRule: p.idMaskRule,
+      },
     };
     setEditingTarget({
       mode: 'edit_page',
@@ -269,18 +366,7 @@ export function App() {
     setPipelineStep('crop');
   };
 
-  const handleConfirmSave = async (
-    rendered: {
-      processedDataUrl: string;
-      unredactedDataUrl?: string;
-      redactions?: ScannedPage['redactions'];
-      redactionStyle?: ScannedPage['redactionStyle'];
-      redactionRule?: ScannedPage['redactionRule'];
-      idMaskRule?: ScannedPage['idMaskRule'];
-      width: number;
-      height: number;
-    }[]
-  ) => {
+  const handleConfirmSave = async (rendered: RenderedPage[]) => {
     const newPages: ScannedPage[] = drafts.map((d, idx) => {
       const r = rendered[idx];
       const paperInfo = buildPaperInfoForSelection(
@@ -314,7 +400,7 @@ export function App() {
     );
 
     const isAndroid = /Android/i.test(navigator.userAgent);
-    let updatedDoc: ScanDocument;
+    let saved: Promise<boolean>;
 
     if (editingTarget.mode === 'new_doc') {
       const now = Date.now();
@@ -324,7 +410,7 @@ export function App() {
         hour: '2-digit',
         minute: '2-digit',
       });
-      updatedDoc = {
+      const created: ScanDocument = {
         id: uid('doc'),
         title: `Tài liệu ${firstPaper === 'auto' ? '' : firstPaper + ' '}${dateStr} ${timeStr}`.trim(),
         createdAt: now,
@@ -334,45 +420,30 @@ export function App() {
         pages: newPages,
         sourceDevice: isAndroid ? 'Android' : 'PC',
       };
-      setDocuments((prev) => [updatedDoc, ...prev]);
-      setActiveDocId(updatedDoc.id);
-    } else if (editingTarget.mode === 'append_doc' && editingTarget.docId) {
-      const targetDoc = documents.find((d) => d.id === editingTarget.docId);
-      if (!targetDoc) return;
-      updatedDoc = {
-        ...targetDoc,
-        updatedAt: Date.now(),
-        pages: [...targetDoc.pages, ...newPages],
-      };
-      setDocuments((prev) =>
-        prev.map((d) => (d.id === updatedDoc.id ? updatedDoc : d))
-      );
-    } else if (
-      editingTarget.mode === 'edit_page' &&
-      editingTarget.docId &&
-      editingTarget.pageIndex !== undefined
-    ) {
-      const targetDoc = documents.find((d) => d.id === editingTarget.docId);
-      if (!targetDoc) return;
-      const pages = targetDoc.pages.map((p, i) =>
-        i === editingTarget.pageIndex ? { ...newPages[0], ocrText: p.ocrText } : p
-      );
-      updatedDoc = {
-        ...targetDoc,
-        updatedAt: Date.now(),
-        pages,
-      };
-      setDocuments((prev) =>
-        prev.map((d) => (d.id === updatedDoc.id ? updatedDoc : d))
-      );
-    } else {
+      commitDocs((prev) => [created, ...prev]);
+      setActiveDocId(created.id);
+      saved = pushDocument(created);
+    } else if (!docsRef.current.some((d) => d.id === editingTarget.docId)) {
+      showToast('Tài liệu này vừa bị xóa trên thiết bị khác.');
       return;
+    } else if (editingTarget.mode === 'append_doc') {
+      saved = updateDocument(editingTarget.docId!, (doc) => ({
+        ...doc,
+        pages: [...doc.pages, ...newPages],
+      }));
+    } else {
+      saved = updateDocument(editingTarget.docId!, (doc) => ({
+        ...doc,
+        pages: doc.pages.map((p) =>
+          p.id === newPages[0].id ? { ...newPages[0], ocrText: p.ocrText } : p
+        ),
+      }));
     }
 
     setPipelineStep('none');
     setDrafts([]);
 
-    const synced = await syncPushDocument(updatedDoc);
+    const synced = await saved;
     if (totalRedacted > 0) {
       showToast(`Đã lưu & tự động che ${totalRedacted} mục Họ tên/CCCD!`);
     } else {
@@ -384,21 +455,38 @@ export function App() {
     }
   };
 
-  const handleUpdateDocument = async (updated: ScanDocument) => {
-    setDocuments((prev) =>
-      prev.map((d) => (d.id === updated.id ? updated : d))
-    );
-    await syncPushDocument(updated);
+  const cancelPipeline = () => {
+    if (
+      editingTarget.mode !== 'edit_page' &&
+      !window.confirm(`Bỏ ${drafts.length} ảnh chưa lưu này?`)
+    ) {
+      return;
+    }
+    setPipelineStep('none');
+    setDrafts([]);
   };
+
+  useBackHandler(Boolean(activeDoc), () => setActiveDocId(null));
+  useBackHandler(androidModalOpen, () => setAndroidModalOpen(false));
+  useBackHandler(pipelineStep === 'crop', cancelPipeline);
 
   const handleDeleteDocument = async (
     e: React.MouseEvent,
     docId: string
   ) => {
     e.stopPropagation();
-    setDocuments((prev) => prev.filter((d) => d.id !== docId));
+    const target = docsRef.current.find((d) => d.id === docId);
+    if (!target) return;
+    if (
+      !window.confirm(
+        `Xóa "${target.title}" (${target.pages.length} trang)?\nTài liệu cũng bị xóa trên các thiết bị đã đồng bộ và không khôi phục được.`
+      )
+    ) {
+      return;
+    }
+    commitDocs((prev) => prev.filter((d) => d.id !== docId));
     if (activeDocId === docId) setActiveDocId(null);
-    await syncDeleteDocument(docId);
+    await syncDeleteDocument(target);
     showToast('Đã xóa tài liệu.');
   };
 
@@ -456,7 +544,7 @@ export function App() {
         <DocumentWorkspace
           doc={activeDoc}
           onBack={() => setActiveDocId(null)}
-          onUpdateDocument={handleUpdateDocument}
+          onUpdateDocument={(fn) => void updateDocument(activeDoc.id, fn)}
           onEditPage={handleEditExistingPage}
           onAddMoreFromCamera={triggerCameraCapture}
           onAddMoreFromUpload={triggerPickImages}
@@ -663,10 +751,7 @@ export function App() {
           activeIdx={draftIdx}
           onChangeActiveIdx={setDraftIdx}
           onUpdateDraft={handleUpdateDraft}
-          onCancel={() => {
-            setPipelineStep('none');
-            setDrafts([]);
-          }}
+          onCancel={cancelPipeline}
           onNext={() => setPipelineStep('enhance')}
         />
       )}
@@ -706,16 +791,17 @@ export function App() {
         isOpen={androidModalOpen}
         onClose={() => setAndroidModalOpen(false)}
         networkInfo={networkInfo}
-        onPcSyncUpdated={() => {
-          refreshDocuments();
-          fetchNetworkInfo().then((info) => {
-            if (info) {
-              setNetworkInfo(info);
-              setServerOnline(true);
-            }
-          });
-        }}
+        onPcSyncUpdated={() => setSyncKey((k) => k + 1)}
       />
+
+      {busy && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-6">
+          <div className="flex items-center gap-3 rounded-2xl bg-white px-6 py-5 text-sm font-bold text-slate-900 shadow-2xl">
+            <span className="h-5 w-5 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
+            <span>{busy}</span>
+          </div>
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toast && (

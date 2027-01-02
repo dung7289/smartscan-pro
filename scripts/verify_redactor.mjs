@@ -14,7 +14,29 @@ await build({
   format: 'esm',
   outfile: outFile,
   external: ['tesseract.js'],
+  plugins: [
+    {
+      // Node không có Web Worker của trình duyệt: gọi thẳng tesseract.js
+      name: 'node-ocr-pool',
+      setup(b) {
+        b.onResolve({ filter: /tesseractPool$/ }, () => ({ path: 'pool', namespace: 'node-pool' }));
+        b.onLoad({ filter: /.*/, namespace: 'node-pool' }, () => ({
+          resolveDir: rootDir,
+          contents: `import { createWorker } from 'tesseract.js';
+            export async function withOcrWorker(langs, _onStatus, job) {
+              const w = await createWorker(langs);
+              try {
+                return await job({ recognize: (c, ...rest) => w.recognize(c.source, ...rest) });
+              } finally {
+                await w.terminate();
+              }
+            }`,
+        }));
+      },
+    },
+  ],
 });
+
 
 const {
   formatMaskedName,
@@ -22,6 +44,20 @@ const {
   extractSensitiveFromOcrLines,
   detectSensitiveOfflineOcr,
 } = await import(`file://${outFile.replace(/\\/g, '/')}`);
+
+// Ảnh và canvas giả: chỉ chuyển đường dẫn ảnh gốc tới bộ OCR
+globalThis.Image = class {
+  set src(v) {
+    this.path = v;
+    queueMicrotask(() => this.onload());
+  }
+};
+globalThis.document = {
+  createElement: () => {
+    const canvas = { getContext: () => ({ drawImage: (img) => (canvas.source = img.path) }) };
+    return canvas;
+  },
+};
 
 // 1. Test masking formatters
 assert.equal(formatMaskedName('NGUYỄN VĂN DƯƠNG', 'keep_first_letter'), 'NGUYỄN VĂN D....');

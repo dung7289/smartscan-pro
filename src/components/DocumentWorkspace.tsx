@@ -13,15 +13,12 @@ import {
   ScanText,
   Trash2,
 } from 'lucide-react';
-import {
-  applyEnhancementFilter,
-  loadImageElement,
-  warpPerspective,
-} from '../lib/scannerEngine';
+import { useBackHandler } from '../lib/backHandler';
+import { rerenderPage } from '../lib/pageRenderer';
+import { loadImageElement } from '../lib/scannerEngine';
 import {
   buildPaperInfoForSelection,
   classifyPaperSize,
-  getTargetAspectRatio,
   PAPER_QUICK_LIST,
 } from '../lib/paperSizes';
 import type {
@@ -41,7 +38,8 @@ import { OcrModal } from './OcrModal';
 interface DocumentWorkspaceProps {
   doc: ScanDocument;
   onBack: () => void;
-  onUpdateDocument: (updated: ScanDocument) => void;
+  /** Nhận hàm sửa, luôn chạy trên bản tài liệu mới nhất. */
+  onUpdateDocument: (fn: (doc: ScanDocument) => ScanDocument) => void;
   onEditPage: (pageIndex: number) => void;
   onAddMoreFromCamera: () => void;
   onAddMoreFromUpload: () => void;
@@ -71,16 +69,30 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     setTitleInput(clean);
     setEditingTitle(false);
     if (clean !== doc.title) {
-      onUpdateDocument({ ...doc, title: clean, updatedAt: Date.now() });
+      onUpdateDocument((d) => ({ ...d, title: clean }));
     }
   };
 
+  useBackHandler(exportOpen, () => setExportOpen(false));
+  useBackHandler(ocrPageIdx !== null, () => setOcrPageIdx(null));
+  useBackHandler(redactPageIdx !== null, () => setRedactPageIdx(null));
+
+  const patchPage = (pageId: string, fn: (p: ScannedPage) => ScannedPage) =>
+    onUpdateDocument((d) => ({
+      ...d,
+      pages: d.pages.map((p) => (p.id === pageId ? fn(p) : p)),
+    }));
+
   const handleMovePage = (idx: number, dir: -1 | 1) => {
-    const target = idx + dir;
-    if (target < 0 || target >= doc.pages.length) return;
-    const pages = [...doc.pages];
-    [pages[idx], pages[target]] = [pages[target], pages[idx]];
-    onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
+    const pageId = doc.pages[idx].id;
+    onUpdateDocument((d) => {
+      const from = d.pages.findIndex((p) => p.id === pageId);
+      const to = from + dir;
+      if (from < 0 || to < 0 || to >= d.pages.length) return d;
+      const pages = [...d.pages];
+      [pages[from], pages[to]] = [pages[to], pages[from]];
+      return { ...d, pages };
+    });
   };
 
   const handleDeletePage = (idx: number) => {
@@ -88,94 +100,68 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       onNotify('Tài liệu cần ít nhất 1 trang.');
       return;
     }
-    const pages = doc.pages.filter((_, i) => i !== idx);
-    onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
+    if (!window.confirm(`Xóa trang ${idx + 1}? Không khôi phục được.`)) return;
+    const pageId = doc.pages[idx].id;
+    onUpdateDocument((d) => ({ ...d, pages: d.pages.filter((p) => p.id !== pageId) }));
   };
 
-  const handleRotatePage = async (idx: number) => {
-    const page = doc.pages[idx];
+  /** Dựng lại trang từ ảnh gốc với góc xoay / khổ giấy mới, giữ nguyên các vùng đã che. */
+  const rebuildPage = async (
+    page: ScannedPage,
+    change: { rotation?: PageRotation; paperSize?: PaperSizeId }
+  ): Promise<ScannedPage | null> => {
     setRotatingId(page.id);
     try {
-      const nextRot = ((page.rotation + 90) % 360) as PageRotation;
       const img = await loadImageElement(page.originalDataUrl);
-      const resolvedSize =
-        page.paperSize === 'auto' ? page.paperInfo.sizeId : page.paperSize;
-      const targetRatio = getTargetAspectRatio(
-        resolvedSize,
-        page.paperInfo,
-        page.lockStandardRatio
+      const rotation = change.rotation ?? page.rotation;
+      const paperSize = change.paperSize ?? page.paperSize;
+      const lockStandardRatio = change.paperSize
+        ? change.paperSize !== 'RECEIPT'
+        : page.lockStandardRatio;
+      const detected = classifyPaperSize(
+        page.corners,
+        img.naturalWidth || img.width,
+        img.naturalHeight || img.height,
+        rotation
       );
-      const warped = warpPerspective(img, page.corners, {
-        targetRatio,
-        maxDimension: 1800,
-        rotation: nextRot,
-      });
-      const enhanced = applyEnhancementFilter(
-        warped,
-        page.filter,
-        page.adjustments
+      const rendered = await rerenderPage(
+        page,
+        {
+          corners: page.corners,
+          rotation,
+          paperSize,
+          paper: detected,
+          lockStandardRatio,
+          filter: page.filter,
+          adjustments: page.adjustments,
+        },
+        img
       );
-      const refreshedPaper = buildPaperInfoForSelection(
-        page.paperSize,
-        classifyPaperSize(page.corners, img.naturalWidth || img.width, img.naturalHeight || img.height, nextRot)
-      );
-      const updatedPage: ScannedPage = {
-        ...page,
-        rotation: nextRot,
-        paperInfo: refreshedPaper,
-        processedDataUrl: enhanced.toDataURL('image/jpeg', 0.92),
-        unredactedDataUrl: undefined,
-        redactions: undefined,
-        width: enhanced.width,
-        height: enhanced.height,
+      const fields = {
+        ...rendered,
+        rotation,
+        paperSize,
+        lockStandardRatio,
+        paperInfo: buildPaperInfoForSelection(paperSize, detected),
       };
-      const pages = doc.pages.map((p, i) => (i === idx ? updatedPage : p));
-      onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
+      patchPage(page.id, (p) => ({ ...p, ...fields }));
+      return { ...page, ...fields };
+    } catch {
+      onNotify('Không xử lý được trang này. Trang được giữ nguyên.');
+      return null;
     } finally {
       setRotatingId(null);
     }
+  };
+
+  const handleRotatePage = (idx: number) => {
+    const page = doc.pages[idx];
+    void rebuildPage(page, { rotation: ((page.rotation + 90) % 360) as PageRotation });
   };
 
   const handleChangePagePaperSize = async (idx: number, nextSize: PaperSizeId) => {
-    const page = doc.pages[idx];
-    setRotatingId(page.id);
-    try {
-      const img = await loadImageElement(page.originalDataUrl);
-      const iw = img.naturalWidth || img.width;
-      const ih = img.naturalHeight || img.height;
-      const detected = classifyPaperSize(page.corners, iw, ih, page.rotation);
-      const nextLock = nextSize !== 'RECEIPT';
-      const resolvedSize = nextSize === 'auto' ? detected.sizeId : nextSize;
-      const targetRatio = getTargetAspectRatio(resolvedSize, detected, nextLock);
-
-      const warped = warpPerspective(img, page.corners, {
-        targetRatio,
-        maxDimension: 1800,
-        rotation: page.rotation,
-      });
-      const enhanced = applyEnhancementFilter(
-        warped,
-        page.filter,
-        page.adjustments
-      );
-      const nextInfo = buildPaperInfoForSelection(nextSize, detected);
-      const updatedPage: ScannedPage = {
-        ...page,
-        paperSize: nextSize,
-        lockStandardRatio: nextLock,
-        paperInfo: nextInfo,
-        processedDataUrl: enhanced.toDataURL('image/jpeg', 0.92),
-        unredactedDataUrl: undefined,
-        redactions: undefined,
-        width: enhanced.width,
-        height: enhanced.height,
-      };
-      const pages = doc.pages.map((p, i) => (i === idx ? updatedPage : p));
-      onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
-      onNotify(`Đã chuyển trang ${idx + 1} sang khổ ${nextInfo.label}`);
-    } finally {
-      setRotatingId(null);
-    }
+    const updated = await rebuildPage(doc.pages[idx], { paperSize: nextSize });
+    if (updated) onNotify(`Đã chuyển trang ${idx + 1} sang khổ ${updated.paperInfo.label}`);
   };
 
   const handleApplyRedaction = (
@@ -189,28 +175,15 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       idMaskRule: IdMaskRule;
     }
   ) => {
-    const pages = doc.pages.map((p, i) =>
-      i === idx
-        ? {
-            ...p,
-            processedDataUrl: payload.processedDataUrl,
-            unredactedDataUrl: payload.unredactedDataUrl,
-            redactions: payload.redactions,
-            redactionStyle: payload.redactionStyle,
-            redactionRule: payload.redactionRule,
-            idMaskRule: payload.idMaskRule,
-          }
-        : p
-    );
-    onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
+    patchPage(doc.pages[idx].id, (p) => ({ ...p, ...payload }));
     setRedactPageIdx(null);
     const activeCount = payload.redactions.filter((r) => r.enabled).length;
     onNotify(`Đã áp dụng che ${activeCount} vùng thông tin trên trang ${idx + 1}.`);
   };
 
   const handleRestoreUnredacted = (idx: number) => {
-    const pages = doc.pages.map((p, i) =>
-      i === idx && p.unredactedDataUrl
+    patchPage(doc.pages[idx].id, (p) =>
+      p.unredactedDataUrl
         ? {
             ...p,
             processedDataUrl: p.unredactedDataUrl,
@@ -219,16 +192,11 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           }
         : p
     );
-    onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
     onNotify(`Đã khôi phục ảnh gốc chưa che cho trang ${idx + 1}.`);
   };
 
-  const handleSaveOcr = (pageId: string, text: string) => {
-    const pages = doc.pages.map((p) =>
-      p.id === pageId ? { ...p, ocrText: text } : p
-    );
-    onUpdateDocument({ ...doc, pages, updatedAt: Date.now() });
-  };
+  const handleSaveOcr = (pageId: string, text: string) =>
+    patchPage(pageId, (p) => ({ ...p, ocrText: text }));
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-5 pb-28 sm:pb-10">
@@ -323,7 +291,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           <button
             type="button"
             onClick={onAddMoreFromLiveCam}
-            className="hidden min-h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 sm:inline-flex cursor-pointer"
+            className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
           >
             <Camera className="h-4 w-4 text-emerald-600" />
             <span>Live Auto-Scan</span>

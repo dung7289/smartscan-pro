@@ -126,4 +126,14 @@ export interface DraftPageInput {
   selectedPaperSize: PaperSizeId;
   lockStandardRatio: boolean;
   detectedPaper: PaperDetectionResult;
+  /** Trang đang sửa: vùng đã che cùng khung cắt / góc xoay cũ, để tính lại vị trí che. */
+  prior?: Pick<
+    ScannedPage,
+    | 'corners'
+    | 'rotation'
+    | 'redactions'
+    | 'redactionStyle'
+    | 'redactionRule'
+    | 'idMaskRule'
+  >;
 }

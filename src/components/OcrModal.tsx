@@ -90,7 +90,22 @@ export const OcrModal: React.FC<OcrModalProps> = ({
 
   const handleCopy = async () => {
     if (!resultText) return;
-    await navigator.clipboard.writeText(resultText);
+    try {
+      await navigator.clipboard.writeText(resultText);
+    } catch {
+      // Trang mở qua http://<ip> không có Clipboard API
+      const ta = document.createElement('textarea');
+      ta.value = resultText;
+      ta.style.position = 'fixed';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (!ok) {
+        onNotify('Trình duyệt không cho sao chép. Hãy chọn chữ rồi sao chép bằng tay.');
+        return;
+      }
+    }
     setCopied(true);
     onNotify('Đã sao chép văn bản OCR');
     setTimeout(() => setCopied(false), 1800);

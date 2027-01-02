@@ -1,4 +1,11 @@
 import { estimateRectAspectRatio } from './paperSizes';
+import {
+  computeHomographyDstToSrc,
+  enhanceRgba,
+  invert3x3,
+  refineCornersFromRgba,
+  warpRgba,
+} from './imageCore';
 import type {
   FilterAdjustments,
   FilterMode,
@@ -15,10 +22,10 @@ export const DEFAULT_CORNERS: QuadCorners = [
 ];
 
 export const FULL_CORNERS: QuadCorners = [
-  { x: 0.01, y: 0.01 },
-  { x: 0.99, y: 0.01 },
-  { x: 0.99, y: 0.99 },
-  { x: 0.01, y: 0.99 },
+  { x: 0, y: 0 },
+  { x: 1, y: 0 },
+  { x: 1, y: 1 },
+  { x: 0, y: 1 },
 ];
 
 /**
@@ -403,6 +410,120 @@ function isPlausibleDocumentQuad(q: QuadCorners): boolean {
 
 function isValidQuadAngles(q: QuadCorners): boolean {
   return isPlausibleDocumentQuad(q);
+}
+
+export { computeHomographyDstToSrc, refineCornersFromRgba };
+
+/**
+ * Tìm các đường thẳng mạnh nhất (biến đổi Hough theo hướng gradient) rồi ghép
+ * 2 cặp cạnh đối diện thành tứ giác ứng viên.
+ */
+function houghQuads(
+  gx: Float32Array,
+  gy: Float32Array,
+  w: number,
+  h: number
+): QuadCorners[] {
+  const T = 90; // bước 2 độ
+  const diag = Math.ceil(Math.hypot(w, h));
+  const R = diag + 1; // rho từ -diag..diag, bước 2px
+  const acc = new Float32Array(T * R);
+  const cosT = Array.from({ length: T }, (_, t) => Math.cos((t * Math.PI) / T));
+  const sinT = Array.from({ length: T }, (_, t) => Math.sin((t * Math.PI) / T));
+
+  for (let y = 3; y < h - 3; y++) {
+    for (let x = 3; x < w - 3; x++) {
+      const i = y * w + x;
+      const mag = Math.hypot(gx[i], gy[i]);
+      if (mag < 2.2) continue;
+      // Chỉ giữ đỉnh gradient theo hướng pháp tuyến
+      const sx = Math.round(gx[i] / mag);
+      const sy = Math.round(gy[i] / mag);
+      const a = i + sy * w + sx;
+      const b = i - sy * w - sx;
+      if (Math.hypot(gx[a], gy[a]) > mag || Math.hypot(gx[b], gy[b]) > mag) continue;
+      const th = Math.round((Math.atan2(gy[i], gx[i]) / Math.PI) * T);
+      const weight = Math.min(mag, 9); // mép mờ vẫn có tiếng nói so với chữ đậm
+      for (let d = -1; d <= 1; d++) {
+        const t = (((th + d) % T) + T) % T;
+        const rho = (x * cosT[t] + y * sinT[t] + diag) / 2;
+        acc[t * R + Math.round(rho)] += weight * (d === 0 ? 1 : 0.6);
+      }
+    }
+  }
+
+  const lines: { t: number; rho: number }[] = [];
+  const minVotes = Math.min(w, h) * 0.5;
+  for (let k = 0; k < 16; k++) {
+    let best = minVotes;
+    let bi = -1;
+    for (let i = 0; i < acc.length; i++) {
+      if (acc[i] > best) {
+        best = acc[i];
+        bi = i;
+      }
+    }
+    if (bi < 0) break;
+    const t = Math.floor(bi / R);
+    const r = bi % R;
+    lines.push({ t, rho: r * 2 - diag });
+    for (let dt = -4; dt <= 4; dt++) {
+      const wrap = t + dt < 0 || t + dt >= T;
+      const tt = (t + dt + T) % T;
+      const rc = wrap ? diag - r : r;
+      for (let dr = -4; dr <= 4; dr++) {
+        const rr = rc + dr;
+        if (rr >= 0 && rr < R) acc[tt * R + rr] = 0;
+      }
+    }
+  }
+
+  const angle = (a: number, b: number) => {
+    const d = Math.abs(a - b) * (180 / T);
+    return Math.min(d, 180 - d);
+  };
+  const pairs: [number, number][] = [];
+  for (let i = 0; i < lines.length; i++) {
+    for (let j = i + 1; j < lines.length; j++) {
+      if (angle(lines[i].t, lines[j].t) <= 28) pairs.push([i, j]);
+    }
+  }
+  const cross = (i: number, j: number): Point2D | null =>
+    intersectLines(
+      { a: cosT[lines[i].t], b: sinT[lines[i].t], c: -lines[i].rho },
+      { a: cosT[lines[j].t], b: sinT[lines[j].t], c: -lines[j].rho }
+    );
+
+  const out: { q: QuadCorners; area: number }[] = [];
+  for (let p = 0; p < pairs.length; p++) {
+    for (let r = p + 1; r < pairs.length; r++) {
+      const [a, b] = pairs[p];
+      const [c, d] = pairs[r];
+      if (a === c || a === d || b === c || b === d) continue;
+      if (angle(lines[a].t, lines[c].t) < 50) continue;
+      const pts = [cross(a, c), cross(c, b), cross(b, d), cross(d, a)];
+      if (
+        pts.some(
+          (pt) => !pt || pt.x < -w * 0.04 || pt.x > w * 1.04 || pt.y < -h * 0.04 || pt.y > h * 1.04
+        )
+      ) {
+        continue;
+      }
+      const q = orderCorners(
+        (pts as Point2D[]).map((pt) => ({
+          x: Math.max(0, Math.min(w, pt.x)),
+          y: Math.max(0, Math.min(h, pt.y)),
+        }))
+      );
+      const area = polygonArea(q);
+      if (area < w * h * 0.1 || !isPlausibleDocumentQuad(q)) continue;
+      out.push({ q, area });
+    }
+  }
+  return out
+    .sort((m, n) => n.area - m.area)
+    .slice(0, 160)
+    .map((o) => o.q);
 }
 
 export interface DetectionOutcome {
@@ -844,6 +965,9 @@ export function detectDocumentCornersFromRgba(
     }
   }
 
+  // Strategy 3: Hough lines (bắt được mép giấy mờ: giấy trắng trên bàn trắng, mép bị đứt đoạn)
+  for (const q of houghQuads(gxMap, gyMap, w, h)) candidateQuads.push(q);
+
   // Score every candidate quad by directed step contrast (luminance + chroma inside vs outside!)
   // Strongly penalizes diagonal lines cutting through the middle of the paper where both sides are paper!
   let bestQuad: QuadCorners | null = null;
@@ -932,6 +1056,33 @@ export function detectDocumentCornersFromRgba(
     return { edgeSupport, stepScore, borderSupport: borderSamples / denom };
   };
 
+  // Dải sát bên trong mép giấy phải đồng màu; nếu lẫn nền (ô caro, đồ vật) thì tứ giác đã lấn ra
+  // ngoài giấy. Chỉ xét sắc độ, không xét độ sáng, để trang bị bóng đổ không bị loại oan.
+  const innerConsistency = (q: QuadCorners, c: Point2D): number => {
+    const cb: number[] = [];
+    const cr: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const a = q[i];
+      const b = q[(i + 1) % 4];
+      for (let k = 1; k < 24; k++) {
+        const ex = a.x + ((b.x - a.x) * k) / 24;
+        const ey = a.y + ((b.y - a.y) * k) / 24;
+        const len = Math.hypot(c.x - ex, c.y - ey) || 1;
+        const x = Math.round(ex + ((c.x - ex) / len) * 6);
+        const y = Math.round(ey + ((c.y - ey) / len) * 6);
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        cb.push(cbBlur[y * w + x]);
+        cr.push(crBlur[y * w + x]);
+      }
+    }
+    if (cb.length < 20) return 1;
+    const med = (v: number[]) => [...v].sort((m, k) => m - k)[v.length >> 1];
+    const mb = med(cb);
+    const mr = med(cr);
+    const good = cb.filter((v, k) => Math.hypot(v - mb, cr[k] - mr) < 11).length;
+    return Math.pow(good / cb.length, 2.5);
+  };
+
   for (const q of candidateQuads) {
     const areaFrac = polygonArea(q) / n;
     if (areaFrac < 0.06 || areaFrac > 0.96) continue;
@@ -972,7 +1123,8 @@ export function detectDocumentCornersFromRgba(
     );
     const paperPrior = minStdDiff < 0.08 ? 1.08 : 1.0;
 
-    const totalScore = edgeScore * stepFactor * areaFactor * paperPrior;
+    const totalScore =
+      edgeScore * stepFactor * areaFactor * paperPrior * innerConsistency(q, centroid);
 
     if (totalScore > bestScore) {
       bestScore = totalScore;
@@ -1001,107 +1153,58 @@ export function detectDocumentCornersFromRgba(
   };
 }
 
+function sourceSize(source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement) {
+  if (source instanceof HTMLVideoElement) return { sw: source.videoWidth, sh: source.videoHeight };
+  if (source instanceof HTMLImageElement) {
+    return { sw: source.naturalWidth || source.width, sh: source.naturalHeight || source.height };
+  }
+  return { sw: source.width, sh: source.height };
+}
+
+const scratch: Record<string, HTMLCanvasElement> = {};
+
+/** Đọc điểm ảnh đã thu nhỏ; dùng lại canvas đệm vì camera gọi hàm này liên tục. */
+function readScaledPixels(
+  key: string,
+  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
+  maxDim: number
+): ImageData | null {
+  const { sw, sh } = sourceSize(source);
+  if (!sw || !sh) return null;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const w = Math.max(48, Math.round(sw * scale));
+  const h = Math.max(48, Math.round(sh * scale));
+  const canvas = (scratch[key] ??= document.createElement('canvas'));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, w, h);
+  return ctx.getImageData(0, 0, w, h);
+}
+
 /**
  * Automatically detects the 4 corners of a paper document in an image or video frame.
+ * `refine` dò lại mép giấy ở độ phân giải cao (dùng cho ảnh đã chụp, không dùng cho khung video).
  */
 export function detectDocumentCorners(
-  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
+  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
+  options: { refine?: boolean } = {}
 ): DetectionOutcome {
-  const srcW =
-    source instanceof HTMLVideoElement
-      ? source.videoWidth
-      : source instanceof HTMLImageElement
-        ? source.naturalWidth || source.width
-        : source.width;
-  const srcH =
-    source instanceof HTMLVideoElement
-      ? source.videoHeight
-      : source instanceof HTMLImageElement
-        ? source.naturalHeight || source.height
-        : source.height;
-
-  if (!srcW || !srcH) {
-    return { detected: false, confidence: 0, corners: DEFAULT_CORNERS };
-  }
-
-  const maxDim = 360;
-  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-  const w = Math.max(48, Math.round(srcW * scale));
-  const h = Math.max(48, Math.round(srcH * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return { detected: false, confidence: 0, corners: DEFAULT_CORNERS };
-
-  ctx.drawImage(source, 0, 0, w, h);
-  const imgData = ctx.getImageData(0, 0, w, h);
-  return detectDocumentCornersFromRgba(imgData.data, w, h);
+  const small = readScaledPixels('detect', source, 360);
+  if (!small) return { detected: false, confidence: 0, corners: DEFAULT_CORNERS };
+  const res = detectDocumentCornersFromRgba(small.data, small.width, small.height);
+  if (!res.detected || !options.refine) return res;
+  const big = readScaledPixels('refine', source, 1600);
+  if (!big) return res;
+  return { ...res, corners: refineCornersFromRgba(big.data, big.width, big.height, res.corners) };
 }
 
-/**
- * Solves 8x8 linear system Ax = b via Gaussian elimination with partial pivoting.
- */
-function solveLinear8(A: number[][], b: number[]): number[] {
-  const n = 8;
-  const M = A.map((row, i) => [...row, b[i]]);
-
-  for (let col = 0; col < n; col++) {
-    let maxRow = col;
-    for (let row = col + 1; row < n; row++) {
-      if (Math.abs(M[row][col]) > Math.abs(M[maxRow][col])) {
-        maxRow = row;
-      }
-    }
-    [M[col], M[maxRow]] = [M[maxRow], M[col]];
-    const pivot = M[col][col];
-    if (Math.abs(pivot) < 1e-10) continue;
-
-    for (let j = col; j <= n; j++) M[col][j] /= pivot;
-    for (let row = 0; row < n; row++) {
-      if (row === col) continue;
-      const factor = M[row][col];
-      for (let j = col; j <= n; j++) {
-        M[row][j] -= factor * M[col][j];
-      }
-    }
-  }
-  return M.map((row) => row[n]);
-}
-
-/**
- * Computes inverse homography matrix mapping dst (u,v) -> src (x,y).
- */
-export function computeHomographyDstToSrc(
-  dstW: number,
-  dstH: number,
-  srcPts: Point2D[]
-): number[] {
-  const dstPts: Point2D[] = [
-    { x: 0, y: 0 },
-    { x: dstW, y: 0 },
-    { x: dstW, y: dstH },
-    { x: 0, y: dstH },
-  ];
-
-  const A: number[][] = [];
-  const b: number[] = [];
-
-  for (let i = 0; i < 4; i++) {
-    const u = dstPts[i].x;
-    const v = dstPts[i].y;
-    const x = srcPts[i].x;
-    const y = srcPts[i].y;
-    A.push([u, v, 1, 0, 0, 0, -x * u, -x * v]);
-    b.push(x);
-    A.push([0, 0, 0, u, v, 1, -y * u, -y * v]);
-    b.push(y);
-  }
-
-  const h = solveLinear8(A, b);
-  return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
-}
+/** Giới hạn cạnh dài ảnh kết quả: ~275 DPI với A4, đủ nét để in và OCR. */
+export const MAX_OUTPUT_DIM = 3200;
 
 export interface WarpOptions {
   targetRatio?: number; // desired width / height after rotation
@@ -1116,331 +1219,94 @@ export function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = (err) => reject(err);
+    img.onerror = () => reject(new Error('Không đọc được file ảnh này.'));
     img.src = src;
   });
 }
 
 /**
- * Performs bilinear-interpolated perspective warp + optional paper aspect ratio normalization + rotation.
+ * Perspective warp + optional paper aspect ratio normalization + rotation.
  */
 export function warpPerspective(
   source: HTMLImageElement | HTMLCanvasElement,
   corners: QuadCorners,
   options: WarpOptions = {}
 ): HTMLCanvasElement {
-  const srcW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
-  const srcH = source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
-  const maxDim = options.maxDimension ?? 1800;
+  const { sw, sh } = sourceSize(source);
+  const maxDim = options.maxDimension ?? MAX_OUTPUT_DIM;
   const rotation = options.rotation ?? 0;
 
-  const srcCanvas = document.createElement('canvas');
-  srcCanvas.width = srcW;
-  srcCanvas.height = srcH;
-  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true })!;
-  srcCtx.drawImage(source, 0, 0, srcW, srcH);
-  const srcData = srcCtx.getImageData(0, 0, srcW, srcH).data;
+  const dist = (a: Point2D, b: Point2D) => Math.hypot((a.x - b.x) * sw, (a.y - b.y) * sh);
+  const area =
+    Math.max(60, dist(corners[0], corners[1]), dist(corners[3], corners[2])) *
+    Math.max(60, dist(corners[0], corners[3]), dist(corners[1], corners[2]));
 
-  const pxCorners = corners.map((c) => ({
-    x: c.x * srcW,
-    y: c.y * srcH,
-  }));
-
-  const topW = Math.hypot(pxCorners[1].x - pxCorners[0].x, pxCorners[1].y - pxCorners[0].y);
-  const botW = Math.hypot(pxCorners[2].x - pxCorners[3].x, pxCorners[2].y - pxCorners[3].y);
-  const leftH = Math.hypot(pxCorners[3].x - pxCorners[0].x, pxCorners[3].y - pxCorners[0].y);
-  const rightH = Math.hypot(pxCorners[2].x - pxCorners[1].x, pxCorners[2].y - pxCorners[1].y);
-
-  let outW = Math.max(60, Math.round(Math.max(topW, botW)));
-  let outH = Math.max(60, Math.round(Math.max(leftH, rightH)));
-  const area = outW * outH;
-
+  // targetRatio applies to the final rotated orientation; otherwise use the 3D-corrected ratio
+  const sideways = rotation === 90 || rotation === 270;
+  let ratio: number;
   if (options.targetRatio && options.targetRatio > 0) {
-    // targetRatio applies to final rotated orientation; adjust pre-rotation W/H accordingly
-    const preRotRatio =
-      rotation === 90 || rotation === 270
-        ? 1 / options.targetRatio
-        : options.targetRatio;
-    outW = Math.max(60, Math.round(Math.sqrt(area * preRotRatio)));
-    outH = Math.max(60, Math.round(outW / preRotRatio));
+    ratio = sideways ? 1 / options.targetRatio : options.targetRatio;
   } else {
-    // Use 3D perspective-corrected aspect ratio so tilted sheets never warp flat/wide
-    const est3d = estimateRectAspectRatio(corners, srcW, srcH);
-    const ratio = Math.max(0.2, Math.min(5, est3d.ratioWH));
-    outW = Math.max(60, Math.round(Math.sqrt(area * ratio)));
-    outH = Math.max(60, Math.round(outW / ratio));
+    ratio = Math.max(0.2, Math.min(5, estimateRectAspectRatio(corners, sw, sh).ratioWH));
   }
+  let outW = Math.sqrt(area * ratio);
+  let outH = outW / ratio;
+  const shrink = Math.min(1, maxDim / Math.max(outW, outH));
+  outW = Math.max(40, Math.round(outW * shrink));
+  outH = Math.max(40, Math.round(outH * shrink));
 
-  if (Math.max(outW, outH) > maxDim) {
-    const s = maxDim / Math.max(outW, outH);
-    outW = Math.max(40, Math.round(outW * s));
-    outH = Math.max(40, Math.round(outH * s));
-  }
+  // Không cần đọc ảnh gốc ở độ phân giải cao hơn nhiều so với đầu ra (nhanh hơn cho bản xem trước)
+  const srcScale = Math.min(1, shrink * 1.5);
+  const rw = Math.max(1, Math.round(sw * srcScale));
+  const rh = Math.max(1, Math.round(sh * srcScale));
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = rw;
+  srcCanvas.height = rh;
+  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true })!;
+  srcCtx.imageSmoothingQuality = 'high';
+  srcCtx.drawImage(source, 0, 0, rw, rh);
+  const src = srcCtx.getImageData(0, 0, rw, rh).data;
+  srcCanvas.width = srcCanvas.height = 0; // trả bộ nhớ ngay (quan trọng trên điện thoại)
 
-  const H = computeHomographyDstToSrc(outW, outH, pxCorners);
   const dstCanvas = document.createElement('canvas');
   dstCanvas.width = outW;
   dstCanvas.height = outH;
   const dstCtx = dstCanvas.getContext('2d')!;
   const dstImg = dstCtx.createImageData(outW, outH);
-  const dstData = dstImg.data;
-
-  for (let v = 0; v < outH; v++) {
-    for (let u = 0; u < outW; u++) {
-      const denom = H[6] * u + H[7] * v + H[8];
-      const sx = (H[0] * u + H[1] * v + H[2]) / denom;
-      const sy = (H[3] * u + H[4] * v + H[5]) / denom;
-
-      const x0 = Math.floor(sx);
-      const y0 = Math.floor(sy);
-      const dstIdx = (v * outW + u) * 4;
-
-      if (x0 < 0 || x0 >= srcW - 1 || y0 < 0 || y0 >= srcH - 1) {
-        const cx = Math.max(0, Math.min(srcW - 1, Math.round(sx)));
-        const cy = Math.max(0, Math.min(srcH - 1, Math.round(sy)));
-        const si = (cy * srcW + cx) * 4;
-        dstData[dstIdx] = srcData[si];
-        dstData[dstIdx + 1] = srcData[si + 1];
-        dstData[dstIdx + 2] = srcData[si + 2];
-        dstData[dstIdx + 3] = 255;
-        continue;
-      }
-
-      const fx = sx - x0;
-      const fy = sy - y0;
-      const w00 = (1 - fx) * (1 - fy);
-      const w10 = fx * (1 - fy);
-      const w01 = (1 - fx) * fy;
-      const w11 = fx * fy;
-
-      const i00 = (y0 * srcW + x0) * 4;
-      const i10 = i00 + 4;
-      const i01 = i00 + srcW * 4;
-      const i11 = i01 + 4;
-
-      dstData[dstIdx] = srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
-      dstData[dstIdx + 1] = srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11;
-      dstData[dstIdx + 2] = srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11;
-      dstData[dstIdx + 3] = 255;
-    }
-  }
-
+  warpRgba(src, rw, rh, corners.map((c) => ({ x: c.x * rw, y: c.y * rh })), dstImg.data, outW, outH);
   dstCtx.putImageData(dstImg, 0, 0);
-
   if (rotation === 0) return dstCanvas;
 
   const rotCanvas = document.createElement('canvas');
-  rotCanvas.width = rotation === 90 || rotation === 270 ? outH : outW;
-  rotCanvas.height = rotation === 90 || rotation === 270 ? outW : outH;
+  rotCanvas.width = sideways ? outH : outW;
+  rotCanvas.height = sideways ? outW : outH;
   const rotCtx = rotCanvas.getContext('2d')!;
-  rotCtx.translate(rotCanvas.width * 0.5, rotCanvas.height * 0.5);
-  rotCtx.rotate((rotation * Math.PI) / 180);
-  rotCtx.drawImage(dstCanvas, -outW * 0.5, -outH * 0.5);
+  // Quay quanh góc nguyên (không quanh tâm .5px) để chữ không bị nhòe
+  if (rotation === 90) rotCtx.setTransform(0, 1, -1, 0, outH, 0);
+  else if (rotation === 180) rotCtx.setTransform(-1, 0, 0, -1, outW, outH);
+  else rotCtx.setTransform(0, -1, 1, 0, 0, outW);
+  rotCtx.drawImage(dstCanvas, 0, 0);
   return rotCanvas;
 }
 
-function clamp255(v: number): number {
-  return v < 0 ? 0 : v > 255 ? 255 : v;
-}
-
 /**
- * Applies CamScanner-style document enhancement filters using O(1) Integral Images
- * for uneven lighting/shadow removal + crisp Vietnamese diacritic preservation.
+ * Applies a document enhancement filter and returns a new canvas.
  */
 export function applyEnhancementFilter(
   inputCanvas: HTMLCanvasElement,
   filter: FilterMode,
   adjustments: FilterAdjustments = { brightness: 0, contrast: 0, sharpness: 25 }
 ): HTMLCanvasElement {
-  const w = inputCanvas.width;
-  const h = inputCanvas.height;
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = w;
-  outCanvas.height = h;
-
-  const inCtx = inputCanvas.getContext('2d', { willReadFrequently: true })!;
-  const outCtx = outCanvas.getContext('2d')!;
-  const srcImg = inCtx.getImageData(0, 0, w, h);
-  const src = srcImg.data;
-  const dstImg = outCtx.createImageData(w, h);
-  const dst = dstImg.data;
-  const n = w * h;
-
-  const needIntegral = filter !== 'original';
-  const radius = Math.max(12, Math.round(Math.max(w, h) / 24));
-  const stride = w + 1;
-
-  let intR: Float64Array | null = null;
-  let intG: Float64Array | null = null;
-  let intB: Float64Array | null = null;
-  let intL: Float64Array | null = null;
-
-  if (needIntegral) {
-    intR = new Float64Array((w + 1) * (h + 1));
-    intG = new Float64Array((w + 1) * (h + 1));
-    intB = new Float64Array((w + 1) * (h + 1));
-    intL = new Float64Array((w + 1) * (h + 1));
-
-    for (let y = 0; y < h; y++) {
-      let sumR = 0, sumG = 0, sumB = 0, sumL = 0;
-      const rowOff = y * w;
-      const curRow = (y + 1) * stride;
-      const prevRow = y * stride;
-      for (let x = 0; x < w; x++) {
-        const i4 = (rowOff + x) * 4;
-        const r = src[i4];
-        const g = src[i4 + 1];
-        const b = src[i4 + 2];
-        const l = 0.299 * r + 0.587 * g + 0.114 * b;
-        sumR += r; sumG += g; sumB += b; sumL += l;
-        intR[curRow + x + 1] = intR[prevRow + x + 1] + sumR;
-        intG[curRow + x + 1] = intG[prevRow + x + 1] + sumG;
-        intB[curRow + x + 1] = intB[prevRow + x + 1] + sumB;
-        intL[curRow + x + 1] = intL[prevRow + x + 1] + sumL;
-      }
-    }
-  }
-
-  const querySum = (table: Float64Array, x0: number, y0: number, x1: number, y1: number) =>
-    table[(y1 + 1) * stride + (x1 + 1)] -
-    table[y0 * stride + (x1 + 1)] -
-    table[(y1 + 1) * stride + x0] +
-    table[y0 * stride + x0];
-
-  const brightOffset = adjustments.brightness * 1.4;
-  const contrastFactor = (259 * (adjustments.contrast * 1.6 + 255)) / (255 * (259 - adjustments.contrast * 1.6));
-
-  for (let y = 0; y < h; y++) {
-    const y0 = Math.max(0, y - radius);
-    const y1 = Math.min(h - 1, y + radius);
-    for (let x = 0; x < w; x++) {
-      const idx = y * w + x;
-      const i4 = idx * 4;
-      let r = src[i4];
-      let g = src[i4 + 1];
-      let b = src[i4 + 2];
-
-      if (filter === 'magic_color' && intR && intG && intB && intL) {
-        const x0 = Math.max(0, x - radius);
-        const x1 = Math.min(w - 1, x + radius);
-        const area = (x1 - x0 + 1) * (y1 - y0 + 1);
-        const bgR = Math.max(40, querySum(intR, x0, y0, x1, y1) / area);
-        const bgG = Math.max(40, querySum(intG, x0, y0, x1, y1) / area);
-        const bgB = Math.max(40, querySum(intB, x0, y0, x1, y1) / area);
-
-        // Divide illumination to whiten paper background while keeping ink & colored stamps
-        let nr = (r / bgR) * 242;
-        let ng = (g / bgG) * 242;
-        let nb = (b / bgB) * 242;
-
-        const lum = 0.299 * nr + 0.587 * ng + 0.114 * nb;
-        const maxC = Math.max(nr, ng, nb);
-        const minC = Math.min(nr, ng, nb);
-        const chroma = maxC - minC;
-
-        // Clean paper background to pure white if low chroma & bright
-        if (lum > 188 && chroma < 38) {
-          const t = Math.min(1, (lum - 188) / 48);
-          nr = nr + (255 - nr) * t;
-          ng = ng + (255 - ng) * t;
-          nb = nb + (255 - nb) * t;
-        } else {
-          // Boost contrast & ink saturation for stamps/signatures/text
-          nr = (nr - 135) * 1.28 + 135;
-          ng = (ng - 135) * 1.28 + 135;
-          nb = (nb - 135) * 1.28 + 135;
-          if (chroma > 18) {
-            const avg = (nr + ng + nb) / 3;
-            nr = avg + (nr - avg) * 1.32;
-            ng = avg + (ng - avg) * 1.32;
-            nb = avg + (nb - avg) * 1.32;
-          }
-        }
-        r = nr; g = ng; b = nb;
-      } else if (filter === 'bw_sharp' && intL) {
-        const bwRad = Math.max(8, Math.round(radius * 0.65));
-        const x0 = Math.max(0, x - bwRad);
-        const x1 = Math.min(w - 1, x + bwRad);
-        const yy0 = Math.max(0, y - bwRad);
-        const yy1 = Math.min(h - 1, y + bwRad);
-        const area = (x1 - x0 + 1) * (yy1 - yy0 + 1);
-        const localMean = querySum(intL, x0, yy0, x1, yy1) / area;
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-
-        // Bradley adaptive threshold with smooth anti-aliased ramp for sharp diacritics
-        const thresh = localMean * 0.89 - 4;
-        const diff = lum - thresh;
-        let val = 255;
-        if (diff < -12) val = 10;
-        else if (diff > 10) val = 255;
-        else {
-          const t = (diff + 12) / 22;
-          const s = t * t * (3 - 2 * t);
-          val = 10 + s * 245;
-        }
-        r = g = b = val;
-      } else if (filter === 'lighten' && intL) {
-        const x0 = Math.max(0, x - radius);
-        const x1 = Math.min(w - 1, x + radius);
-        const area = (x1 - x0 + 1) * (y1 - y0 + 1);
-        const localMean = Math.max(55, querySum(intL, x0, y0, x1, y1) / area);
-        const gain = Math.min(2.1, 228 / localMean);
-        // Gentle illumination normalization preserving photos/ID portraits
-        const blendGain = 1 + (gain - 1) * 0.68;
-        r = r * blendGain + 8;
-        g = g * blendGain + 8;
-        b = b * blendGain + 8;
-      } else if (filter === 'grayscale' && intL) {
-        const x0 = Math.max(0, x - radius);
-        const x1 = Math.min(w - 1, x + radius);
-        const area = (x1 - x0 + 1) * (y1 - y0 + 1);
-        const localMean = Math.max(45, querySum(intL, x0, y0, x1, y1) / area);
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        let v = (lum / localMean) * 238;
-        v = (v - 135) * 1.25 + 135;
-        if (v > 215) v = 255;
-        r = g = b = v;
-      }
-
-      // Apply user adjustments (brightness & contrast)
-      r = contrastFactor * (r + brightOffset - 128) + 128;
-      g = contrastFactor * (g + brightOffset - 128) + 128;
-      b = contrastFactor * (b + brightOffset - 128) + 128;
-
-      dst[i4] = clamp255(r);
-      dst[i4 + 1] = clamp255(g);
-      dst[i4 + 2] = clamp255(b);
-      dst[i4 + 3] = 255;
-    }
-  }
-
-  // Lightweight Unsharp Mask for text crispness
-  const sharpStrength = (adjustments.sharpness / 100) * 0.65;
-  if (sharpStrength > 0.02 && w > 4 && h > 4) {
-    const copy = new Uint8ClampedArray(dst);
-    for (let y = 1; y < h - 1; y++) {
-      const row = y * w;
-      for (let x = 1; x < w - 1; x++) {
-        const i4 = (row + x) * 4;
-        for (let c = 0; c < 3; c++) {
-          const center = copy[i4 + c];
-          const avgNb =
-            (copy[i4 - 4 + c] +
-              copy[i4 + 4 + c] +
-              copy[i4 - w * 4 + c] +
-              copy[i4 + w * 4 + c]) *
-            0.25;
-          dst[i4 + c] = clamp255(center + (center - avgNb) * sharpStrength);
-        }
-      }
-    }
-  }
-
-  // Silence unused variable warning when n is referenced
-  if (n < 0) return outCanvas;
-
-  outCtx.putImageData(dstImg, 0, 0);
-  return outCanvas;
+  const { width: w, height: h } = inputCanvas;
+  const img = inputCanvas
+    .getContext('2d', { willReadFrequently: true })!
+    .getImageData(0, 0, w, h);
+  enhanceRgba(img.data, w, h, filter, adjustments);
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  out.getContext('2d')!.putImageData(img, 0, 0);
+  return out;
 }
 
 /**
@@ -1609,26 +1475,7 @@ export function generateDemoSceneDataUrl(): string {
   ctx.restore();
 
   // Forward-warp docCanvas into dstQuad via inverse homography inside bounding box
-  const srcPts: Point2D[] = [
-    { x: 0, y: 0 },
-    { x: docW, y: 0 },
-    { x: docW, y: docH },
-    { x: 0, y: docH },
-  ];
-  const A: number[][] = [];
-  const bVec: number[] = [];
-  for (let i = 0; i < 4; i++) {
-    const u = dstQuad[i].x;
-    const v = dstQuad[i].y;
-    const x = srcPts[i].x;
-    const y = srcPts[i].y;
-    A.push([u, v, 1, 0, 0, 0, -x * u, -x * v]);
-    bVec.push(x);
-    A.push([0, 0, 0, u, v, 1, -y * u, -y * v]);
-    bVec.push(y);
-  }
-  const hMat = solveLinear8(A, bVec);
-  const homography = [hMat[0], hMat[1], hMat[2], hMat[3], hMat[4], hMat[5], hMat[6], hMat[7], 1];
+  const homography = invert3x3(computeHomographyDstToSrc(docW, docH, dstQuad));
 
   const docImg = dCtx.getImageData(0, 0, docW, docH).data;
   const sceneImg = ctx.getImageData(0, 0, W, H);
